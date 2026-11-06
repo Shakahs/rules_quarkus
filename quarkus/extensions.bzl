@@ -509,7 +509,6 @@ load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_extension_impl.
 load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_native_app_impl.bzl", "quarkus_native_app_rule")
 load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_native_container_app_impl.bzl", "quarkus_native_container_app_rule")
 load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_test_impl.bzl", _quarkus_integration_test = "quarkus_integration_test", _quarkus_test = "quarkus_test")
-load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_container_test.bzl", "quarkus_container_test")
 load("@com_clementguillot_rules_quarkus//quarkus/private:versions.bzl", "DEFAULT_NATIVE_BUILDER_IMAGE")
 load("@rules_java//java:java_library.bzl", "java_library")
 
@@ -847,10 +846,21 @@ def quarkus_test(name, srcs = None, deps = None, test_packages = None, test_clas
     if prepared.kwargs.get("session_lifecycle"):
         prepared.kwargs["session_lifecycle_original"] = "@maven//:io_quarkus_quarkus_junit"
 
-    quarkus_container_test(
+    prepared.kwargs.setdefault("reuse_runtime", True)
+    execution_properties = dict(prepared.kwargs.get("exec_properties", {{}}))
+    execution_properties.setdefault("test.workload-isolation-type", "firecracker")
+    execution_properties.setdefault("test.recycle-runner", "true")
+    execution_properties.setdefault("test.allow-remote-snapshots", "true")
+    execution_properties.setdefault("test.preserve-workspace", "true")
+    execution_properties.setdefault("test.EstimatedFreeDiskBytes", "20GB")
+    execution_properties["test.enable-vfs"] = "false"
+    if prepared.kwargs["reuse_runtime"]:
+        execution_properties["model_assembly.preserve-workspace"] = "true"
+        execution_properties["model_assembly.clean-workspace-inputs"] = "*"
+        execution_properties["model_assembly.enable-vfs"] = "false"
+    prepared.kwargs["exec_properties"] = execution_properties
+    _quarkus_test(
         name = name,
-        test_image_registry = "{test_image_registry}",
-        test_image_repository = "{test_image_repository}",
         quarkus_version = _QUARKUS_VERSION,
         quarkifier_tool = _QUARKIFIER_TOOL,
         deployment_deps = _DEPLOYMENT_DEPS,
@@ -1445,8 +1455,6 @@ filegroup(name = "runtime_catalog", srcs = ["runtime-catalog-v1.json"])
         content = _DEFS_BZL_TEMPLATE.format(
             minor = _sanitize_version(_extract_minor_version(rctx.attr.quarkus_version)),
             version = rctx.attr.quarkus_version,
-            test_image_registry = rctx.attr.test_image_registry,
-            test_image_repository = rctx.attr.test_image_repository,
         ),
     )
 
@@ -1467,8 +1475,6 @@ _rules_quarkus_repo = repository_rule(
             doc = "Maven coordinate keys mapped to target names when maven.override replaces a locked artifact.",
         ),
         "quarkus_version": attr.string(mandatory = True, doc = "Quarkus version."),
-        "test_image_registry": attr.string(),
-        "test_image_repository": attr.string(),
         "_directory_indexes_patch": attr.label(default = Label("//quarkus/patches:directory_indexes.patch")),
         "_test_session_patch": attr.label(default = Label("//quarkus/patches:test_session.patch")),
     },
@@ -1518,8 +1524,6 @@ def _quarkus_impl(mctx):
         "platform_boms": tc.platform_boms or ["io.quarkus.platform:quarkus-bom:" + version],
         "platform_properties": tc.platform_properties,
         "runtime_target_overrides": tc.runtime_target_overrides,
-        "test_image_registry": tc.test_image_registry,
-        "test_image_repository": tc.test_image_repository,
     }
     repo_attrs["lock_file"] = tc.lock_file
     repo_attrs["build_time_artifacts"] = tc.build_time_artifacts
@@ -1528,8 +1532,6 @@ def _quarkus_impl(mctx):
 
 _toolchain_tag = tag_class(
     attrs = {
-        "test_image_registry": attr.string(doc = "Registry hosting SOCI-enabled test runtime images."),
-        "test_image_repository": attr.string(doc = "Repository receiving test runtime images during the build."),
         "artifact_repositories": attr.string_list(
             doc = "Maven repositories containing every artifact in lock_file.",
         ),

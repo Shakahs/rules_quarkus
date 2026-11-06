@@ -24,16 +24,6 @@ http_archive(
     urls = ["https://github.com/awslabs/soci-snapshotter/archive/refs/tags/v0.16.1.tar.gz"],
 )
 
-test_runtime_images = use_extension("@rules_img//img:extensions.bzl", "images")
-test_runtime_images.pull(
-    name = "quarkus_test_base",
-    layer_handling = "lazy",
-    registry = "gcr.io",
-    repository = "flame-public/rbe-ubuntu24-04",
-    digest = "sha256:71e019772915a1406208ecff3749977560af4a0470ad052b5744f76cf7d97639",
-)
-use_repo(test_runtime_images, "rules_img_images.bzl")
-
 bazel_dep(name = "rules_cc", version = "0.2.19")
 bazel_dep(name = "rules_graalvm", version = "0.11.1")
 
@@ -112,6 +102,13 @@ bazel_dep(name = "rules_jvm_external", version = "6.10")
 # The worker protocol, for the incremental Scala.js module tool (//scalajs).
 bazel_dep(name = "bazel_worker_java", version = "0.0.11")
 bazel_dep(name = "protobuf", version = "33.4")
+bazel_dep(name = "bazel_remote_apis", version = "")
+bazel_dep(name = "grpc", version = "1.80.0")
+git_override(
+    module_name = "bazel_remote_apis",
+    remote = "https://github.com/bazelbuild/remote-apis.git",
+    commit = "c2c07e3d718d3d490a4958344d9c3e47de0bfaf3",
+)
 
 # Quarkus 3.39 dependencies
 maven = use_extension("@rules_jvm_external//:extensions.bzl", "maven")

@@ -38,6 +38,7 @@ def quarkifier_targets(minor, maven_repo):
         visibility = ["//quarkifier:__pkg__"],
         deps = [
             ":" + version_res_name,
+            "@bazel_remote_apis//build/bazel/remote/execution/v2:remote_execution_java_proto",
             "@bazel_worker_java//:worker_protocol_java_proto",
             "@bazel_worker_java//src/main/java/com/google/devtools/build/lib/worker:work_request_handlers",
             # Quarkus Bootstrap
@@ -81,6 +82,7 @@ def quarkifier_targets(minor, maven_repo):
         use_testrunner = False,
         deps = [
             ":" + lib_name,
+            "@bazel_remote_apis//build/bazel/remote/execution/v2:remote_execution_java_proto",
             "@bazel_worker_java//:worker_protocol_java_proto",
             "@protobuf//java/core",
             maven_repo + "//:io_quarkus_quarkus_bootstrap_app_model",

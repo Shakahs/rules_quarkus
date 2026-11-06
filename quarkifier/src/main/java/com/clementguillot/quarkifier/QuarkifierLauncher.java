@@ -23,8 +23,11 @@ public final class QuarkifierLauncher {
     System.setProperty(JUL_MANAGER_PROPERTY, JBOSS_LOG_MANAGER);
     if (Arrays.asList(args).contains("--persistent_worker")) {
       try (var handler = new WorkRequestHandlerBuilder(new WorkRequestCallback((request, writer) -> {
-        writer.printf("Quarkifier worker request: %d arguments%n", request.getArgumentsCount());
+        writer.printf("Quarkifier worker request: %d arguments, %d input digests%n",
+            request.getArgumentsCount(), request.getInputsCount());
         var command = QuarkifierCommand.createCommandLine();
+        AssembleModelCommand assembler = command.getSubcommands().get("assemble-model").getCommand();
+        assembler.setInputDigests(request.getInputsList());
         command.setOut(writer);
         command.setErr(writer);
         return command.execute(request.getArgumentsList().toArray(String[]::new));
