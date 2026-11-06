@@ -24,8 +24,6 @@ public final class QuarkifierLauncher {
     if (Arrays.asList(args).contains("--persistent_worker")) {
       try (var handler = new WorkRequestHandlerBuilder(new WorkRequestCallback((request, writer) -> {
         var command = QuarkifierCommand.createCommandLine();
-        AssembleModelCommand assembler = command.getSubcommands().get("assemble-model").getCommand();
-        assembler.setInputDigests(request.getInputsList());
         command.setOut(writer);
         command.setErr(writer);
         return command.execute(request.getArgumentsList().toArray(String[]::new));

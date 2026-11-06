@@ -17,6 +17,7 @@ public class NativeFirstApplicationRequestTest {
     assertEquals(1, Integer.getInteger("rules.quarkus.fixture.application.starts", 0));
     assertEquals(0, Integer.getInteger("rules.quarkus.fixture.application.stops", 0));
     String identity = applicationLifecycle.getApplicationIdentity();
+    System.out.println("Quarkus fixture application: " + identity);
     String previous = System.getProperty("rules.quarkus.fixture.native-identity", identity);
     assertEquals(previous, identity);
     System.setProperty("rules.quarkus.fixture.native-identity", identity);

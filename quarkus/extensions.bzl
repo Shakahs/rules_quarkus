@@ -509,6 +509,7 @@ load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_extension_impl.
 load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_native_app_impl.bzl", "quarkus_native_app_rule")
 load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_native_container_app_impl.bzl", "quarkus_native_container_app_rule")
 load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_test_impl.bzl", _quarkus_integration_test = "quarkus_integration_test", _quarkus_test = "quarkus_test")
+load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_container_test.bzl", "quarkus_container_test")
 load("@com_clementguillot_rules_quarkus//quarkus/private:versions.bzl", "DEFAULT_NATIVE_BUILDER_IMAGE")
 load("@rules_java//java:java_library.bzl", "java_library")
 
@@ -841,18 +842,12 @@ def quarkus_test(name, srcs = None, deps = None, test_packages = None, test_clas
         kwargs,
     )
 
-    if prepared.kwargs.get("reuse_runtime", True):
-        prepared.kwargs["reuse_runtime"] = True
-        prepared.kwargs["session_lifecycle"] = "@rules_quarkus//testing:session_lifecycle"
-        prepared.kwargs["guest_test_worker"] = "@rules_quarkus//testing:guest_test_worker"
-        worker_properties = dict(prepared.kwargs.get("exec_properties", {{}}))
-        worker_properties["model_assembly.preserve-workspace"] = "true"
-        worker_properties["model_assembly.clean-workspace-inputs"] = "*"
-        prepared.kwargs["exec_properties"] = worker_properties
+    prepared.kwargs["session_lifecycle"] = "@rules_quarkus//testing:session_lifecycle"
+    prepared.kwargs["guest_test_worker"] = "@rules_quarkus//testing:guest_test_worker"
     if prepared.kwargs.get("session_lifecycle"):
         prepared.kwargs["session_lifecycle_original"] = "@maven//:io_quarkus_quarkus_junit"
 
-    _quarkus_test(
+    quarkus_container_test(
         name = name,
         quarkus_version = _QUARKUS_VERSION,
         quarkifier_tool = _QUARKIFIER_TOOL,

@@ -2,81 +2,128 @@
 set -euo pipefail
 
 RUNFILES_DIR="${RUNFILES_DIR:-${TEST_SRCDIR:-${BASH_SOURCE[0]}.runfiles}}"
-WORKSPACE_DIR="${RUNFILES_DIR}/%{workspace}"
-%{runfiles_env}
-JAVA="${WORKSPACE_DIR}/%{java_home}/bin/java"
-WORKER_JAR="${WORKSPACE_DIR}/%{worker_jar}"
-WORKER_MAIN=com.clementguillot.quarkifier.testing.runtime.GuestTestWorker
-IDENTITY=$(cat "${WORKSPACE_DIR}/%{identity}")
-# This key is a declared Bazel output, including the JDK, model, dependencies and flags.
-# A missing VM snapshot simply leaves no socket, and follows the same cold-start path.
-RUNTIME_DIR="/tmp/rules-quarkus/${IDENTITY}"
-ENDPOINT="${RUNTIME_DIR}/worker.sock"
+HOST_WORKSPACE_DIR="${RUNFILES_DIR}/%{workspace}"
+IDENTITY=$(cat "${HOST_WORKSPACE_DIR}/%{image_digest}")
+REUSE_RUNTIME=%{reuse_runtime}
+CONTAINER_NAME="quarkus-test-${IDENTITY#sha256:}"
+ENDPOINT=/tmp/quarkus/worker.sock
 
-if ! "$JAVA" -cp "$WORKER_JAR" "$WORKER_MAIN" probe "$ENDPOINT"; then
-  # A guest executes one test action at a time. Close incompatible applications
-  # through their existing worker endpoint before starting the replacement.
-  for previous_endpoint in /tmp/rules-quarkus/*/worker.sock; do
-    if [ -S "$previous_endpoint" ] && "$JAVA" -cp "$WORKER_JAR" "$WORKER_MAIN" probe "$previous_endpoint"; then
-      "$JAVA" -cp "$WORKER_JAR" "$WORKER_MAIN" stop "$previous_endpoint"
-    fi
-  done
-  rm -rf "$RUNTIME_DIR"
-  mkdir -p "$RUNTIME_DIR/tmp"
-  rm -f "$ENDPOINT"
-  (
-    cd "$RUNTIME_DIR"
-    export RUNFILES_DIR
-    export TEST_TMPDIR="$RUNTIME_DIR/tmp"
-    export RULES_QUARKUS_WORKER_ENDPOINT="$ENDPOINT"
-    exec setsid "$WORKSPACE_DIR/%{launcher}"
-  ) </dev/null >"$RUNTIME_DIR/worker.log" 2>&1 &
-  worker_pid=$!
-  deadline=$((SECONDS + 120))
-  until "$JAVA" -cp "$WORKER_JAR" "$WORKER_MAIN" probe "$ENDPOINT"; do
-    if ! kill -0 "$worker_pid" 2>/dev/null || [ "$SECONDS" -ge "$deadline" ]; then
-      cat "$RUNTIME_DIR/worker.log" >&2
-      echo "ERROR: Quarkus test worker did not start" >&2
+_record_runtime_reuse() {
+  local reused="$1" result="$2"
+  local evidence
+  printf -v evidence 'reused: %s\nresult: %s\n' "$reused" "$result"
+  if [ "$result" != reuse-disabled ]; then
+    evidence+=$(printf 'runtime identity: %s\n' "$IDENTITY")
+    evidence+=$'\n'
+  fi
+  if [ -n "${TEST_UNDECLARED_OUTPUTS_DIR:-}" ]; then
+    mkdir -p "$TEST_UNDECLARED_OUTPUTS_DIR"
+    printf '%s' "$evidence" >"$TEST_UNDECLARED_OUTPUTS_DIR/runtime-reuse.txt"
+  fi
+  if [ -n "${TEST_UNDECLARED_OUTPUTS_ANNOTATIONS_DIR:-}" ]; then
+    mkdir -p "$TEST_UNDECLARED_OUTPUTS_ANNOTATIONS_DIR"
+    printf 'runtime-reuse.txt\n%s' "$evidence" >"$TEST_UNDECLARED_OUTPUTS_ANNOTATIONS_DIR/runtime-reuse.part"
+  fi
+}
+
+# Keep evidence even if loading or starting the runtime fails.
+_record_runtime_reuse false startup-failed
+
+if [ "$REUSE_RUNTIME" = false ]; then
+  CONTAINER_NAME+="-once-$$"
+fi
+
+if [ "$REUSE_RUNTIME" = true ] && docker exec "$CONTAINER_NAME" /quarkus/client probe "$ENDPOINT" 2>/dev/null; then
+  echo "Quarkus runtime reused: $IDENTITY"
+  _record_runtime_reuse true reused
+else
+  # Docker owns retained root filesystems; no retained process mounts /workspace.
+  if [ "$REUSE_RUNTIME" = true ]; then
+    while IFS= read -r previous; do
+      if [ -n "$previous" ]; then
+        docker exec "$previous" /quarkus/client stop "$ENDPOINT" || true
+        docker rm --force "$previous"
+      fi
+    done < <(docker ps -aq --filter label=rules.quarkus.test-runtime=true)
+  fi
+  "${HOST_WORKSPACE_DIR}/%{image_loader}"
+  docker run --detach --name "$CONTAINER_NAME" \
+    --label rules.quarkus.test-runtime=true \
+    --network host --user 0 \
+    --mount type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock \
+    '%{image_tag}'
+  deadline=$((SECONDS + 180))
+  until docker exec "$CONTAINER_NAME" /quarkus/client probe "$ENDPOINT" 2>/dev/null; do
+    if [ "$(docker inspect --format '{{.State.Running}}' "$CONTAINER_NAME")" != true ] || [ "$SECONDS" -ge "$deadline" ]; then
+      docker logs "$CONTAINER_NAME" >&2
+      echo "ERROR: Quarkus container test runtime did not start" >&2
       exit 1
     fi
     sleep 0.2
   done
   echo "Quarkus runtime started: $IDENTITY"
-  RUNTIME_REUSE_RESULT=started
-  RUNTIME_REUSED=false
-else
-  echo "Quarkus runtime reused: $IDENTITY"
-  RUNTIME_REUSE_RESULT=reused
-  RUNTIME_REUSED=true
+  if [ "$REUSE_RUNTIME" = true ]; then
+    _record_runtime_reuse false started
+  else
+    _record_runtime_reuse false reuse-disabled
+  fi
 fi
 
-# Bazel uploads this directory as test artifacts, independently of console output.
-if [ -n "${TEST_UNDECLARED_OUTPUTS_DIR:-}" ]; then
-  mkdir -p "$TEST_UNDECLARED_OUTPUTS_DIR"
-  printf 'reused: %s\nresult: %s\nruntime identity: %s\n' \
-    "$RUNTIME_REUSED" "$RUNTIME_REUSE_RESULT" "$IDENTITY" >"$TEST_UNDECLARED_OUTPUTS_DIR/runtime-reuse.txt"
-fi
+HOST_TEST_TMPDIR="$TEST_TMPDIR"
+HOST_OUTPUTS_DIR="${TEST_UNDECLARED_OUTPUTS_DIR:-}"
+HOST_XML_OUTPUT_FILE="${XML_OUTPUT_FILE:-}"
+REPORTS_DIR=$(mktemp -d "$HOST_TEST_TMPDIR/junit-console-reports.XXXXXX")
+docker exec "$CONTAINER_NAME" mkdir -p \
+  /tmp/quarkus/request/tmp /tmp/quarkus/request/outputs /tmp/quarkus/request/reports
 
-# Bazel's test setup concatenates .part files into its explicitly declared
-# test.outputs_manifest/ANNOTATIONS action output (plain text, never zipped).
-if [ -n "${TEST_UNDECLARED_OUTPUTS_ANNOTATIONS_DIR:-}" ]; then
-  mkdir -p "$TEST_UNDECLARED_OUTPUTS_ANNOTATIONS_DIR"
-  printf 'runtime-reuse.txt\nreused: %s\nresult: %s\nruntime identity: %s\n' \
-    "$RUNTIME_REUSED" "$RUNTIME_REUSE_RESULT" "$IDENTITY" >"$TEST_UNDECLARED_OUTPUTS_ANNOTATIONS_DIR/runtime-reuse.part"
-fi
-
-REPORTS_DIR=$(mktemp -d "$TEST_TMPDIR/junit-console-reports.XXXXXX")
+# The client forwards this action's environment through the existing worker API.
+# Runfile references resolve inside the image; writable outputs stay in Docker's rootfs.
+WORKSPACE_DIR="/quarkus/runfiles/%{workspace}"
+%{runfiles_env}
+docker_environment=()
+while IFS= read -r -d '' entry; do
+  docker_environment+=(--env "$entry")
+done < <(env -0)
+docker_environment+=(
+  --env RUNFILES_DIR=/quarkus/runfiles
+  --env TEST_SRCDIR=/quarkus/runfiles
+  --env TEST_TMPDIR=/tmp/quarkus/request/tmp
+  --env TEST_UNDECLARED_OUTPUTS_DIR=/tmp/quarkus/request/outputs
+  --env TEST_UNDECLARED_OUTPUTS_ANNOTATIONS_DIR=/tmp/quarkus/request/annotations
+  --env XML_OUTPUT_FILE=/tmp/quarkus/request/test.xml
+  --env HOME=/root
+  --env DOCKER_HOST=unix:///var/run/docker.sock
+)
 set +e
-"$JAVA" -cp "$WORKER_JAR" "$WORKER_MAIN" execute "$ENDPOINT" \
-  %{test_args} --reports-dir="$REPORTS_DIR"
+docker exec "${docker_environment[@]}" "$CONTAINER_NAME" /quarkus/client execute "$ENDPOINT" \
+  %{test_args} --reports-dir=/tmp/quarkus/request/reports "$@"
 FINAL_EXIT=$?
 set -e
+if [ "$FINAL_EXIT" -ne 0 ]; then
+  while IFS= read -r service_container; do
+    if [ -n "$service_container" ]; then
+      docker inspect --format '{{.Name}} mounts: {{json .Mounts}}' "$service_container" >&2 || true
+      docker logs --tail 40 "$service_container" >&2 || true
+    fi
+  done < <(docker ps -aq --filter label=com.docker.compose.service)
+fi
 
-# Use the same report merger as the ordinary launcher.
-source "${WORKSPACE_DIR}/%{reports_helper}"
-if [ -n "${XML_OUTPUT_FILE:-}" ] && ! _write_bazel_test_xml "$XML_OUTPUT_FILE" "$REPORTS_DIR"; then
+# Copy this request's results after execution, without a persistent workspace mount.
+docker cp "$CONTAINER_NAME:/tmp/quarkus/request/reports/." "$REPORTS_DIR"
+docker cp "$CONTAINER_NAME:/tmp/quarkus/request/tmp/." "$HOST_TEST_TMPDIR"
+if [ -n "$HOST_OUTPUTS_DIR" ]; then
+  docker cp "$CONTAINER_NAME:/tmp/quarkus/request/outputs/." "$HOST_OUTPUTS_DIR"
+fi
+docker exec "$CONTAINER_NAME" rm -rf /tmp/quarkus/request
+
+source "${HOST_WORKSPACE_DIR}/%{reports_helper}"
+if [ -n "$HOST_XML_OUTPUT_FILE" ] && ! _write_bazel_test_xml "$HOST_XML_OUTPUT_FILE" "$REPORTS_DIR"; then
   echo "ERROR: Failed to write Bazel JUnit XML report" >&2
   if [ "$FINAL_EXIT" -eq 0 ]; then FINAL_EXIT=1; fi
 fi
 rm -rf "$REPORTS_DIR"
+if [ "$REUSE_RUNTIME" = false ]; then
+  docker exec "$CONTAINER_NAME" /quarkus/client stop "$ENDPOINT"
+  docker rm --force "$CONTAINER_NAME"
+fi
 exit "$FINAL_EXIT"

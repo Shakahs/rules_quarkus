@@ -12,6 +12,16 @@ bazel_dep(name = "aspect_rules_js", version = "3.5.1")
 bazel_dep(name = "aspect_rules_esbuild", version = "0.27.1")
 bazel_dep(name = "bazel_lib", version = "3.7.2")
 bazel_dep(name = "rules_pkg", version = "1.3.0")
+bazel_dep(name = "rules_img", version = "0.3.24")
+
+test_runtime_images = use_extension("@rules_img//img:extensions.bzl", "images")
+test_runtime_images.pull(
+    name = "quarkus_test_base",
+    registry = "gcr.io",
+    repository = "flame-public/rbe-ubuntu24-04",
+    digest = "sha256:71e019772915a1406208ecff3749977560af4a0470ad052b5744f76cf7d97639",
+)
+use_repo(test_runtime_images, "rules_img_images.bzl")
 
 bazel_dep(name = "rules_cc", version = "0.2.19")
 bazel_dep(name = "rules_graalvm", version = "0.11.1")
@@ -58,14 +68,6 @@ bazel_dep(name = "rules_jvm_external", version = "6.10")
 # The worker protocol, for the incremental Scala.js module tool (//scalajs).
 bazel_dep(name = "bazel_worker_java", version = "0.0.11")
 bazel_dep(name = "protobuf", version = "33.4")
-bazel_dep(name = "bazel_remote_apis", version = "")
-# REAPI loads gRPC's BUILD macros; 1.80 uses rules_cc on Bazel 9.
-bazel_dep(name = "grpc", version = "1.80.0")
-git_override(
-    module_name = "bazel_remote_apis",
-    remote = "https://github.com/bazelbuild/remote-apis.git",
-    commit = "c2c07e3d718d3d490a4958344d9c3e47de0bfaf3",
-)
 
 # Quarkus 3.39 dependencies
 maven = use_extension("@rules_jvm_external//:extensions.bzl", "maven")

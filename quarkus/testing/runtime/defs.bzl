@@ -6,6 +6,12 @@ load("@rules_java//java:java_test.bzl", "java_test")
 
 def quarkus_session_lifecycle_test(name, quarkus_test):
     """Builds the fixture as consumer application code against its selected Quarkus version."""
+    # Export-only modules still have an empty class directory in the application model.
+    java_library(
+        name = name + "_empty_module",
+        testonly = True,
+        srcs = [Label("//quarkus/testing/runtime:PackageOnlyModule.java")],
+    )
     java_import(
         name = name + "_worker_support",
         testonly = True,
@@ -35,6 +41,7 @@ def quarkus_session_lifecycle_test(name, quarkus_test):
         ],
         deps = [
             ":" + name + "_application",
+            ":" + name + "_empty_module",
             ":" + name + "_worker_support",
             "@maven//:io_quarkus_quarkus_arc",
             "@maven//:io_quarkus_quarkus_core",
@@ -53,6 +60,7 @@ def quarkus_session_lifecycle_test(name, quarkus_test):
         jvm_flags = ["-Drules.quarkus.test.reuse-application=true"],
         exec_properties = {
             "test.workload-isolation-type": "firecracker",
+            "test.init-dockerd": "true",
             "test.recycle-runner": "true",
             "test.allow-remote-snapshots": "true",
             "test.runner-recycling-key": "quarkus-guest-test-worker-v1",
@@ -71,6 +79,7 @@ def quarkus_session_lifecycle_test(name, quarkus_test):
             test_classes = ["com.clementguillot.quarkifier.testing.application." + test_class],
             exec_properties = {
                 "test.workload-isolation-type": "firecracker",
+                "test.init-dockerd": "true",
                 "test.recycle-runner": "true",
                 "test.allow-remote-snapshots": "true",
                 "test.runner-recycling-key": "quarkus-native-test-worker-v2",
@@ -96,6 +105,7 @@ def quarkus_session_lifecycle_test(name, quarkus_test):
         ],
         exec_properties = {
             "test.workload-isolation-type": "firecracker",
+            "test.init-dockerd": "true",
             "test.recycle-runner": "true",
             "test.allow-remote-snapshots": "true",
             "test.runner-recycling-key": "quarkus-native-test-worker-v2",
