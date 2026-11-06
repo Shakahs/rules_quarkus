@@ -17,6 +17,7 @@ bazel_dep(name = "rules_img", version = "0.3.24")
 test_runtime_images = use_extension("@rules_img//img:extensions.bzl", "images")
 test_runtime_images.pull(
     name = "quarkus_test_base",
+    layer_handling = "lazy",
     registry = "gcr.io",
     repository = "flame-public/rbe-ubuntu24-04",
     digest = "sha256:71e019772915a1406208ecff3749977560af4a0470ad052b5744f76cf7d97639",

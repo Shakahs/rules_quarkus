@@ -97,7 +97,7 @@ def quarkus_container_test(name, **kwargs):
     _runtime_image_layer(
         name = name + "_runtime_layer",
         runtime = ":" + name + "_runtime",
-        compress = "none",
+        compress = "gzip",
         format = "tar",
         testonly = True,
         tags = ["manual"],

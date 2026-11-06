@@ -4,6 +4,7 @@ load("@rules_java//java:java_binary.bzl", "java_binary")
 load("@rules_java//java:java_library.bzl", "java_library")
 load("@rules_java//java:java_test.bzl", "java_test")
 load("@rules_img_images.bzl", "image")
+load("@rules_img//img:image.bzl", "image_optimize")
 load(":application_model_aspect_test.bzl", "application_model_aspect_test_suite")
 load(":build_properties_test.bzl", "build_properties_test_suite")
 load(":codegen_metadata_test.bzl", "codegen_metadata_test_suite")
@@ -33,10 +34,13 @@ exports_files([
     "versions.bzl",
 ])
 
-alias(
+image_optimize(
     name = "test_runtime_base",
-    actual = image("quarkus_test_base"),
+    compress = "gzip",
+    estargz = "disabled",
+    image = image("quarkus_test_base"),
     visibility = ["//visibility:public"],
+    zstd_chunked = "disabled",
 )
 
 java_library(
