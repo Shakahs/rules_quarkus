@@ -849,6 +849,8 @@ def quarkus_test(name, srcs = None, deps = None, test_packages = None, test_clas
 
     quarkus_container_test(
         name = name,
+        test_image_registry = "{test_image_registry}",
+        test_image_repository = "{test_image_repository}",
         quarkus_version = _QUARKUS_VERSION,
         quarkifier_tool = _QUARKIFIER_TOOL,
         deployment_deps = _DEPLOYMENT_DEPS,
@@ -1443,6 +1445,8 @@ filegroup(name = "runtime_catalog", srcs = ["runtime-catalog-v1.json"])
         content = _DEFS_BZL_TEMPLATE.format(
             minor = _sanitize_version(_extract_minor_version(rctx.attr.quarkus_version)),
             version = rctx.attr.quarkus_version,
+            test_image_registry = rctx.attr.test_image_registry,
+            test_image_repository = rctx.attr.test_image_repository,
         ),
     )
 
@@ -1463,6 +1467,8 @@ _rules_quarkus_repo = repository_rule(
             doc = "Maven coordinate keys mapped to target names when maven.override replaces a locked artifact.",
         ),
         "quarkus_version": attr.string(mandatory = True, doc = "Quarkus version."),
+        "test_image_registry": attr.string(),
+        "test_image_repository": attr.string(),
         "_directory_indexes_patch": attr.label(default = Label("//quarkus/patches:directory_indexes.patch")),
         "_test_session_patch": attr.label(default = Label("//quarkus/patches:test_session.patch")),
     },
@@ -1512,6 +1518,8 @@ def _quarkus_impl(mctx):
         "platform_boms": tc.platform_boms or ["io.quarkus.platform:quarkus-bom:" + version],
         "platform_properties": tc.platform_properties,
         "runtime_target_overrides": tc.runtime_target_overrides,
+        "test_image_registry": tc.test_image_registry,
+        "test_image_repository": tc.test_image_repository,
     }
     repo_attrs["lock_file"] = tc.lock_file
     repo_attrs["build_time_artifacts"] = tc.build_time_artifacts
@@ -1520,6 +1528,8 @@ def _quarkus_impl(mctx):
 
 _toolchain_tag = tag_class(
     attrs = {
+        "test_image_registry": attr.string(doc = "Registry hosting SOCI-enabled test runtime images."),
+        "test_image_repository": attr.string(doc = "Repository receiving test runtime images during the build."),
         "artifact_repositories": attr.string_list(
             doc = "Maven repositories containing every artifact in lock_file.",
         ),

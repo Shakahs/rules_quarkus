@@ -60,10 +60,10 @@ def quarkus_session_lifecycle_test(name, quarkus_test):
         jvm_flags = ["-Drules.quarkus.test.reuse-application=true"],
         exec_properties = {
             "test.workload-isolation-type": "firecracker",
-            "test.init-dockerd": "true",
+            "test.init-dockerd": "false",
             "test.recycle-runner": "true",
             "test.allow-remote-snapshots": "true",
-            "test.runner-recycling-key": "quarkus-guest-test-worker-v1",
+            "test.runner-recycling-key": "quarkus-guest-test-worker-v2",
             "test.EstimatedCPU": "1",
             "test.EstimatedMemory": "2GB",
         },
@@ -79,10 +79,10 @@ def quarkus_session_lifecycle_test(name, quarkus_test):
             test_classes = ["com.clementguillot.quarkifier.testing.application." + test_class],
             exec_properties = {
                 "test.workload-isolation-type": "firecracker",
-                "test.init-dockerd": "true",
+                "test.init-dockerd": "false",
                 "test.recycle-runner": "true",
                 "test.allow-remote-snapshots": "true",
-                "test.runner-recycling-key": "quarkus-native-test-worker-v2",
+                "test.runner-recycling-key": "quarkus-native-test-worker-v3",
                 "test.EstimatedCPU": "2",
                 "test.EstimatedMemory": "3GB",
             },
@@ -105,12 +105,13 @@ def quarkus_session_lifecycle_test(name, quarkus_test):
         ],
         exec_properties = {
             "test.workload-isolation-type": "firecracker",
-            "test.init-dockerd": "true",
+            "test.init-dockerd": "false",
             "test.recycle-runner": "true",
             "test.allow-remote-snapshots": "true",
-            "test.runner-recycling-key": "quarkus-native-test-worker-v2",
+            "test.runner-recycling-key": "quarkus-native-test-worker-v3",
             "test.EstimatedCPU": "2",
             "test.EstimatedMemory": "3GB",
+            "test.EstimatedFreeDiskBytes": "20GB",
         },
     )
     quarkus_test(

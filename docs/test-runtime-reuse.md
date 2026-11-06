@@ -3,8 +3,10 @@
 The public `quarkus_test` macro packages its declared runtime into an OCI image
 and runs the existing retained JUnit/Quarkus session in the guest Docker daemon.
 This is enabled for every public `quarkus_test`; consumers do not change their
-per-class test targets. Separate-action reuse has been verified on hosted BuildBuddy,
-including matching JVM and application identities across different invocations.
+per-class test targets. Separate-action reuse has been verified for matching
+runtime images on hosted BuildBuddy, including matching JVM and application
+identities across different invocations. This does not establish reuse across
+ERP classes with different runtime images.
 
 ## Bazel owns compatibility and test invalidation
 
@@ -12,8 +14,11 @@ including matching JVM and application identities across different invocations.
 aspects, assembles the explicit TEST model, and chooses the configured Bazel JDK.
 It exposes these artifacts and the declared test data using `rules_pkg`'s
 `PackageFilesInfo`. `rules_img`'s layer factory, `image_manifest`,
-and `image_load` produce and load the runtime image. No Docker daemon is required
-to build the image. The test action loads it when no compatible runtime exists.
+produce the runtime image and its SOCI v2 index. `image_push` publishes that index
+to the registry configured by `quarkus.toolchain(test_image_registry = ...,
+test_image_repository = ...)` as a prerequisite of the test. No Docker daemon is
+required to build or publish the image. Test runfiles contain the publication
+receipt and image digests, rather than copies of the image layers.
 
 The manifest's `digest` output is the runtime identity. It includes the JDK,
 runtime and deployment classpaths, model, declared data, JVM flags, startup
@@ -29,17 +34,51 @@ Targets with genuinely different runtime inputs get different images. The rules
 do not combine test libraries or broaden their dependency graphs. Bazel retains
 its normal action-level test invalidation and caching.
 
+### Current limitations
+
+Each runtime image currently has one additional gzip layer containing its JDK,
+classpaths, application model, test library, and data. The base image is shared,
+but a change to any runtime input rebuilds that additional layer. Shared image
+layer construction has not yet been implemented.
+
+The launcher names its container by the complete image manifest digest and
+replaces an incompatible previous container. Separate per-class test libraries
+normally produce different digests, preventing JVM/application reuse between
+those classes. The matching-image fixtures below do not cover that ERP case.
+Sharing layers alone would not correct this container identity limitation.
+
 The layer factory receives directory artifacts directly, including empty roots
 referenced by the application model. An intermediate `pkg_tar` was removed after
 the ERP test demonstrated that its tree import omitted empty root directories.
 
 ## Test action execution
 
+The existing test launcher first invokes `soci_docker_runtime`. On a cold VM,
+this starts the SOCI 0.16.1 snapshotter with the Linux 5.15 ioctl compatibility
+patch, an explicitly configured
+containerd, and Docker using that containerd with `storage-driver=soci`.
+`init-dockerd=false` prevents BuildBuddy from starting its default Docker daemon.
+On a retained VM the helper reuses the SOCI-enabled daemon. Configurations and
+the snapshotter binary built from checksum-pinned source are declared Bazel
+inputs; the daemon's
+executable and configurations are installed outside `/workspace` so they do not
+prevent workspace unmounting. Existing executor-provided registry credentials
+are passed to `docker login`, whose configuration the upstream SOCI keychain
+also reads. No registry credentials are embedded in build inputs.
+The launcher exports the same `DOCKER_CONFIG` path used by the helper so its own
+pulls find those credentials. Containerized tests reserve 20 GB of guest scratch
+disk by default for SOCI's span cache and Docker's writable layers; application
+execution properties can request more.
+
 The test action probes the container named by the manifest digest using
 `docker exec`. A compatible live session is reused. Otherwise the action closes
-an incompatible previous session, loads the image with `image_load`, and starts
+an incompatible previous session, pulls the immutable registry index with
+`docker pull`, and starts
 the container. A missing snapshot follows this same cold path. BuildBuddy owns
 snapshot selection and preservation; neither Bazel nor BuildBuddy is patched.
+SOCI resolves the published index and reads compressed layer ranges on demand.
+The Dev Services wrappers use this same daemon and registry-pull path, tagging
+the pulled images with their existing Testcontainers/Compose names.
 
 The runtime has host networking and the guest Docker socket for Quarkus Dev
 Services. Its JDK and classpath live in Docker's root filesystem. It never binds
@@ -80,6 +119,28 @@ copy at launch.
 and closes/removes its container after the request.
 
 ## Recorded evidence
+
+The historical runtime-reuse results below predate SOCI daemon integration.
+The initial SOCI path started Docker/containerd and prepared ECR remote
+snapshots on hosted BuildBuddy, but container creation was blocked by the guest's
+Linux 5.15 OverlayFS handling of unsupported FUSE `FS_IOC_GETFLAGS` requests.
+Invocation `e8d1abe8-cbf1-4748-be25-b8824eced767` records the exact request and
+`ENOTTY` response. BuildBuddy's server-side Linux 6.1 guest-kernel option handles
+this case; no client execution property exposes that option.
+
+The approved `quarkus/patches/soci_linux_5_15.patch` implements that read-only
+query, returning zero inode flags while preserving `ENOTTY` for unsupported
+commands. Invocation `f309dcaf-feb2-4c36-b9dd-9c473d2c97ab` passed the ioctl
+regression tests and the hosted Ryuk execution test: two remote snapshots and
+two absent compressed layer blobs were recorded before Ryuk ran successfully.
+This proves lazy image loading and container execution. Quarkus suite and JVM
+reuse validation on this SOCI path are separate from that focused check.
+
+Invocation `37e05ffd-cc19-446a-b7d8-d4851c52c4d0` then passed both consumer
+Quarkus lifecycle tests through SOCI. The native-launcher test records
+`Quarkus runtime reused` and the same JVM PID `396` and start time
+`1793954030860` for successive requests. This verifies retained JVM/application
+execution with the new image-loading path; it is not a full ERP-suite result.
 
 Every executed test writes a plain-text `runtime-reuse.txt` and a
 `TEST_UNDECLARED_OUTPUTS_ANNOTATIONS_DIR/runtime-reuse.part`. Bazel concatenates

@@ -1,7 +1,7 @@
 """Packages the declared Quarkus test runtime and executes it in the guest Docker daemon."""
 
-load("@rules_img//img:image.bzl", "image_manifest")
-load("@rules_img//img:load.bzl", "image_load")
+load("@rules_img//img:image.bzl", "image_index", "image_manifest")
+load("@rules_img//img:push.bzl", "image_push")
 load("@rules_img//img/private/common:build.bzl", "TOOLCHAINS")
 load("@rules_img//img/private/common:layer_attrs.bzl", "layer_attrs")
 load("@rules_img//img/private/common:tar_layer.bzl", "create_tar_layer", "resolve_layer_settings")
@@ -44,7 +44,8 @@ def _container_test_impl(ctx):
         substitutions = {
             "%{workspace}": ctx.workspace_name,
             "%{image_digest}": ctx.file.image_digest.short_path,
-            "%{image_loader}": ctx.executable.image_loader.short_path,
+            "%{index_digest}": ctx.file.index_digest.short_path,
+            "%{docker_runtime}": ctx.executable._docker_runtime.short_path,
             "%{image_tag}": ctx.attr.image_tag,
             "%{reuse_runtime}": "true" if ctx.attr.reuse_runtime else "false",
             "%{test_args}": runtime.test_args,
@@ -52,8 +53,10 @@ def _container_test_impl(ctx):
             "%{reports_helper}": ctx.file._reports_helper.short_path,
         },
     )
-    runfiles = ctx.runfiles(files = [ctx.file.image_digest, ctx.executable.image_loader, ctx.file._reports_helper])
-    runfiles = runfiles.merge(ctx.attr.image_loader[DefaultInfo].default_runfiles)
+    runfiles = ctx.runfiles(
+        files = [ctx.file.image_digest, ctx.file.index_digest, ctx.executable._docker_runtime, ctx.file._reports_helper],
+        transitive_files = ctx.attr.publication[DefaultInfo].files,
+    ).merge(ctx.attr._docker_runtime[DefaultInfo].default_runfiles)
     return [
         DefaultInfo(executable = launcher, runfiles = runfiles),
         ctx.attr.runtime[QuarkusContinuousTestInfo],
@@ -67,26 +70,34 @@ _container_test = rule(
     attrs = {
         "runtime": attr.label(providers = [QuarkusContainerRuntimeInfo, QuarkusContinuousTestInfo]),
         "image_digest": attr.label(allow_single_file = True),
-        "image_loader": attr.label(executable = True, cfg = "target"),
+        "index_digest": attr.label(allow_single_file = True),
+        "publication": attr.label(),
         "image_tag": attr.string(),
         "reuse_runtime": attr.bool(default = True),
         "_launcher_template": attr.label(default = Label(":test_worker_launcher.sh.tpl"), allow_single_file = True),
         "_reports_helper": attr.label(default = Label(":test_reports.sh"), allow_single_file = True),
+        "_docker_runtime": attr.label(default = Label(":soci_docker_runtime"), executable = True, cfg = "target"),
     },
 )
 
-def quarkus_container_test(name, **kwargs):
+def quarkus_container_test(name, test_image_registry, test_image_repository, **kwargs):
     """Keeps test selection outside the immutable runtime image, retaining per-target caching."""
     reuse_runtime = kwargs.get("reuse_runtime", True)
+    if not test_image_registry or not test_image_repository:
+        fail("quarkus.toolchain requires test_image_registry and test_image_repository for SOCI test execution")
     test_attributes = {}
     for key in ["size", "timeout", "flaky", "shard_count", "args", "tags", "visibility", "target_compatible_with", "exec_compatible_with", "exec_properties", "features", "deprecation"]:
         if key in kwargs:
             test_attributes[key] = kwargs[key]
     properties = dict(test_attributes.get("exec_properties", {}))
     properties.setdefault("test.workload-isolation-type", "firecracker")
-    properties.setdefault("test.init-dockerd", "true")
+    properties.setdefault("test.init-dockerd", "false")
     properties.setdefault("test.recycle-runner", "true")
     properties.setdefault("test.allow-remote-snapshots", "true")
+
+    # SOCI's retained spans and Docker's writable layers live on the guest's
+    # scratch disk, not in the action workspace. Unreserved guests can fill it.
+    properties.setdefault("test.EstimatedFreeDiskBytes", "20GB")
     test_attributes["exec_properties"] = properties
     runtime_kwargs = dict(kwargs)
     runtime_kwargs["container_runtime"] = True
@@ -104,6 +115,7 @@ def quarkus_container_test(name, **kwargs):
     )
     image_manifest(
         name = name + "_runtime_image",
+        soci = "enabled",
         base = Label(":test_runtime_base"),
         layers = [":" + name + "_runtime_layer"],
         entrypoint = ["/bin/bash", "-c", "mkdir -p /tmp/quarkus/runtime /tmp/quarkus/runtime-outputs; exec /quarkus/start"],
@@ -125,14 +137,33 @@ def quarkus_container_test(name, **kwargs):
         testonly = True,
         tags = ["manual"],
     )
-    image_repository = native.package_name().lower().replace("/", "-").replace("_", "-") or "runtime"
-    image_tag = "docker.io/quarkus-test/" + image_repository + ":" + name.lower().replace("_", "-")
-    image_load(
-        name = name + "_runtime_image_load",
-        image = ":" + name + "_runtime_image",
-        tag = image_tag,
-        daemon = "docker",
-        tool_cfg = "target",
+    image_index(
+        name = name + "_runtime_image_soci_index",
+        manifests = [":" + name + "_runtime_image"],
+        testonly = True,
+        tags = ["manual"],
+    )
+    image_push(
+        name = name + "_runtime_image_soci_push",
+        image = ":" + name + "_runtime_image_soci_index",
+        registry = test_image_registry,
+        repository = test_image_repository,
+        push_at_build_time = "enabled",
+        push_at_build_time_content = "all",
+        testonly = True,
+        tags = ["manual"],
+    )
+    native.filegroup(
+        name = name + "_runtime_image_soci_publication",
+        srcs = [":" + name + "_runtime_image_soci_push"],
+        output_group = "push_at_build_time",
+        testonly = True,
+        tags = ["manual"],
+    )
+    native.filegroup(
+        name = name + "_runtime_image_index_digest",
+        srcs = [":" + name + "_runtime_image_soci_index"],
+        output_group = "digest",
         testonly = True,
         tags = ["manual"],
     )
@@ -140,8 +171,9 @@ def quarkus_container_test(name, **kwargs):
         name = name,
         runtime = ":" + name + "_runtime",
         image_digest = ":" + name + "_runtime_image_digest",
-        image_loader = ":" + name + "_runtime_image_load",
-        image_tag = image_tag,
+        index_digest = ":" + name + "_runtime_image_index_digest",
+        publication = ":" + name + "_runtime_image_soci_publication",
+        image_tag = test_image_registry + "/" + test_image_repository,
         reuse_runtime = reuse_runtime,
         **test_attributes
     )

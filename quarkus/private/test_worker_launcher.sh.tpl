@@ -1,12 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# The helper logs Docker in here for both CLI pulls and the retained SOCI
+# keychain. Export it in this process too: child exports do not reach a parent.
+export DOCKER_CONFIG=/root/.docker
 RUNFILES_DIR="${RUNFILES_DIR:-${TEST_SRCDIR:-${BASH_SOURCE[0]}.runfiles}}"
 HOST_WORKSPACE_DIR="${RUNFILES_DIR}/%{workspace}"
 IDENTITY=$(cat "${HOST_WORKSPACE_DIR}/%{image_digest}")
 REUSE_RUNTIME=%{reuse_runtime}
 CONTAINER_NAME="quarkus-test-${IDENTITY#sha256:}"
 ENDPOINT=/tmp/quarkus/worker.sock
+INDEX_DIGEST=$(cat "${HOST_WORKSPACE_DIR}/%{index_digest}")
+IMAGE_REFERENCE='%{image_tag}'"@$INDEX_DIGEST"
+"${HOST_WORKSPACE_DIR}/%{docker_runtime}"
 
 _record_runtime_reuse() {
   local reused="$1" result="$2"
@@ -46,16 +52,18 @@ else
       fi
     done < <(docker ps -aq --filter label=rules.quarkus.test-runtime=true)
   fi
-  "${HOST_WORKSPACE_DIR}/%{image_loader}"
+  docker pull "$IMAGE_REFERENCE"
   docker run --detach --name "$CONTAINER_NAME" \
     --label rules.quarkus.test-runtime=true \
     --network host --user 0 \
     --mount type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock \
-    '%{image_tag}'
+    "$IMAGE_REFERENCE"
   deadline=$((SECONDS + 180))
   until docker exec "$CONTAINER_NAME" /quarkus/client probe "$ENDPOINT" 2>/dev/null; do
     if [ "$(docker inspect --format '{{.State.Running}}' "$CONTAINER_NAME")" != true ] || [ "$SECONDS" -ge "$deadline" ]; then
       docker logs "$CONTAINER_NAME" >&2
+      df -h / >&2 || true
+      tail -n 80 /var/log/quarkus-container-runtime/{soci,containerd,docker}.log >&2 || true
       echo "ERROR: Quarkus container test runtime did not start" >&2
       exit 1
     fi

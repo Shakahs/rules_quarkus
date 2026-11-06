@@ -1,0 +1,125 @@
+diff --git a/fs/layer/node.go b/fs/layer/node.go
+--- a/fs/layer/node.go
++++ b/fs/layer/node.go
+@@ -505,6 +505,23 @@ func (n *node) Getattr(ctx context.Context, f fusefs.FileHandle, out *fuse.AttrOut) syscall.Errno {
+ 	return 0
+ }
+ 
++var _ = (fusefs.NodeIoctler)((*node)(nil))
++
++// Ioctl reports the file flags supported by SOCI's read-only image nodes.
++// Linux 5.15 OverlayFS queries these flags when copying up directories and
++// propagates ENOTTY, rather than treating it as an unsupported query.
++func (n *node) Ioctl(ctx context.Context, f fusefs.FileHandle, cmd uint32, arg uint64, input []byte, output []byte) (int32, syscall.Errno) {
++	if cmd != unix.FS_IOC_GETFLAGS {
++		return 0, syscall.ENOTTY
++	}
++	if len(output) < 4 {
++		return 0, syscall.EINVAL
++	}
++	// SOCI does not expose immutable, append-only, or other inode flags.
++	clear(output[:4])
++	return 0, 0
++}
++
+ var _ = (fusefs.NodeGetxattrer)((*node)(nil))
+ 
+ func (n *node) Getxattr(ctx context.Context, attr string, dest []byte) (uint32, syscall.Errno) {
+diff --git a/fs/layer/node_test.go b/fs/layer/node_test.go
+--- a/fs/layer/node_test.go
++++ b/fs/layer/node_test.go
+@@ -18,6 +18,9 @@
+ package layer
+ 
+ import (
++	"bytes"
++	"context"
++	"syscall"
+ 	"testing"
+ 
+ 	"github.com/awslabs/soci-snapshotter/metadata"
+@@ -26,6 +29,30 @@ import (
+ 	"github.com/hanwen/go-fuse/v2/fuse"
+ )
+ 
++func TestNodeIoctlFileFlags(t *testing.T) {
++	var n node
++	output := []byte{255, 255, 255, 255, 255}
++	// Linux amd64 FS_IOC_GETFLAGS uses a four-byte output buffer.
++	const getFileFlags = 0x80086601
++	result, errno := n.Ioctl(context.Background(), nil, getFileFlags, 0, nil, output)
++	if result != 0 || errno != 0 || !bytes.Equal(output, []byte{0, 0, 0, 0, 255}) {
++		t.Fatalf("file flags: result=%d errno=%v output=%v", result, errno, output)
++	}
++	_, errno = n.Ioctl(context.Background(), nil, getFileFlags, 0, nil, output[:3])
++	if errno != syscall.EINVAL {
++		t.Fatalf("short output: got %v, want EINVAL", errno)
++	}
++}
++
++func TestNodeIoctlUnsupportedCommand(t *testing.T) {
++	var n node
++	output := []byte{255, 255, 255, 255}
++	result, errno := n.Ioctl(context.Background(), nil, 0, 0, nil, output)
++	if result != 0 || errno != syscall.ENOTTY || !bytes.Equal(output, []byte{255, 255, 255, 255}) {
++		t.Fatalf("unsupported ioctl: result=%d errno=%v output=%v", result, errno, output)
++	}
++}
++
+ func TestEntryToAttr(t *testing.T) {
+ 	testcases := []struct {
+ 		name     string
+diff --git a/ztoc/compression/gzip_zinfo.go b/ztoc/compression/gzip_zinfo.go
+--- a/ztoc/compression/gzip_zinfo.go
++++ b/ztoc/compression/gzip_zinfo.go
+@@ -18,8 +18,6 @@
+ 
+ package compression
+ 
+-// #cgo CFLAGS: -I${SRCDIR}/
+-// #cgo LDFLAGS: -L${SRCDIR}/../out -l:libz.a
+ // #include "gzip_zinfo.h"
+ // #include <stdlib.h>
+ // #include <stdint.h>
+diff --git a/ztoc/compression/BUILD.bazel b/ztoc/compression/BUILD.bazel
+new file mode 100644
+--- /dev/null
++++ b/ztoc/compression/BUILD.bazel
+@@ -0,0 +1,23 @@
++load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
++
++go_library(
++    name = "compression",
++    srcs = glob(["*.go", "*.c", "*.h"], exclude = ["*_test.go"]),
++    cgo = True,
++    cdeps = ["@@zlib+//:zlib"],
++    importpath = "github.com/awslabs/soci-snapshotter/ztoc/compression",
++    visibility = ["//visibility:public"],
++    deps = [
++        "//ztoc/compression/fbs/zinfo",
++        "@com_github_google_flatbuffers//go",
++    ],
++)
++
++go_test(
++    name = "compression_test",
++    srcs = glob(["*_test.go"]),
++    embed = [":compression"],
++)
++
++# zlib is supplied through CcInfo; upstream's local libz.a is not an input.
++
+diff --git a/ztoc/compression/fbs/zinfo/BUILD.bazel b/ztoc/compression/fbs/zinfo/BUILD.bazel
+new file mode 100644
+--- /dev/null
++++ b/ztoc/compression/fbs/zinfo/BUILD.bazel
+@@ -0,0 +1,9 @@
++load("@io_bazel_rules_go//go:def.bzl", "go_library")
++
++go_library(
++    name = "zinfo",
++    srcs = glob(["*.go"]),
++    importpath = "github.com/awslabs/soci-snapshotter/ztoc/compression/fbs/zinfo",
++    visibility = ["//visibility:public"],
++    deps = ["@com_github_google_flatbuffers//go"],
++)
