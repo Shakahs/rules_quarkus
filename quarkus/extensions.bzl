@@ -412,6 +412,73 @@ def _write_conditional_build(rctx, all_jars):
     """Materializes conditional candidates without placing them on the public runtime graph."""
     return _write_jar_build(rctx, "conditional", all_jars)
 
+def _write_test_session_build(rctx):
+    """Builds the opt-in session lifecycle patch against the consumer's Quarkus version."""
+    # Both supported versions have identical source for these two classes. Pin
+    # each download, rather than inspecting or modifying the Maven cache.
+    sources = {
+        "io/quarkus/test/junit/AbstractQuarkusTestWithContextExtension.java": "94892f3655187ea904a5362ff0941fa35d8bea14e8e97e02d8d76cc41381e8a2",
+        "io/quarkus/test/junit/launcher/CustomLauncherInterceptor.java": "e56e2f04d406f638a886115740d0eddaa94a649740acb8a88dd065d91d5edc16",
+    }
+    for path, checksum in sources.items():
+        rctx.download(
+            url = "https://raw.githubusercontent.com/quarkusio/quarkus/{}/test-framework/junit/src/main/java/{}".format(rctx.attr.quarkus_version, path),
+            output = "testing/" + path,
+            sha256 = checksum,
+        )
+    rctx.patch(rctx.attr._test_session_patch, strip = 1)
+    rctx.file("testing/BUILD.bazel", content = """\
+load("@rules_java//java:java_import.bzl", "java_import")
+load("@rules_java//java:java_library.bzl", "java_library")
+load("@rules_java//java:java_single_jar.bzl", "java_single_jar")
+package(default_visibility = ["//visibility:public"])
+java_import(
+    name = "worker_support",
+    testonly = True,
+    jars = ["@com_clementguillot_rules_quarkus//quarkus/testing/runtime:worker_support"],
+)
+java_library(
+    name = "guest_test_worker_classes",
+    testonly = True,
+    srcs = [
+        "@com_clementguillot_rules_quarkus//quarkus/testing/runtime:GuestTestWorker.java",
+        "@com_clementguillot_rules_quarkus//quarkus/testing/runtime:SessionConsoleCommand.java",
+    ],
+    deps = [
+        ":worker_support",
+        "@maven//:org_junit_platform_junit_platform_console_standalone",
+    ],
+)
+java_single_jar(
+    name = "guest_test_worker",
+    testonly = True,
+    deps = [":guest_test_worker_classes"],
+)
+java_library(
+    name = "session_lifecycle_classes",
+    testonly = True,
+    srcs = glob(["io/**/*.java"]),
+    deps = [
+        "@maven//:io_quarkus_quarkus_junit",
+        "@maven//:io_quarkus_quarkus_junit_config",
+        "@maven//:io_quarkus_quarkus_value_registry",
+        "@maven//:io_smallrye_config_smallrye_config_core",
+        "@maven//:org_jboss_logging_jboss_logging",
+        "@maven//:org_junit_jupiter_junit_jupiter_api",
+        "@maven//:org_junit_platform_junit_platform_launcher",
+    ],
+)
+filegroup(
+    name = "original_junit_jar",
+    srcs = ["@maven//:io_quarkus_quarkus_junit"],
+)
+java_single_jar(
+    name = "session_lifecycle",
+    testonly = True,
+    deps = [":libsession_lifecycle_classes.jar", ":original_junit_jar"],
+)
+""")
+
 # ---- Generated @rules_quarkus//quarkus:defs.bzl ----
 
 _DEFS_BZL_TEMPLATE = """\
@@ -773,6 +840,17 @@ def quarkus_test(name, srcs = None, deps = None, test_packages = None, test_clas
         build_properties,
         kwargs,
     )
+
+    if prepared.kwargs.get("reuse_runtime", True):
+        prepared.kwargs["reuse_runtime"] = True
+        prepared.kwargs["session_lifecycle"] = "@rules_quarkus//testing:session_lifecycle"
+        prepared.kwargs["guest_test_worker"] = "@rules_quarkus//testing:guest_test_worker"
+        worker_properties = dict(prepared.kwargs.get("exec_properties", {{}}))
+        worker_properties["model_assembly.preserve-workspace"] = "true"
+        worker_properties["model_assembly.clean-workspace-inputs"] = "*"
+        prepared.kwargs["exec_properties"] = worker_properties
+    if prepared.kwargs.get("session_lifecycle"):
+        prepared.kwargs["session_lifecycle_original"] = "@maven//:io_quarkus_quarkus_junit"
 
     _quarkus_test(
         name = name,
@@ -1339,6 +1417,7 @@ def _rules_quarkus_repo_impl(rctx):
     if rctx.os.environ.get("REPIN") != "1":
         _materialize_locked_maven_graph(rctx)
     _write_platform_catalog(rctx)
+    _write_test_session_build(rctx)
 
     rctx.file("BUILD.bazel", content = """\
 package(default_visibility = ["//visibility:public"])
@@ -1390,6 +1469,7 @@ _rules_quarkus_repo = repository_rule(
         ),
         "quarkus_version": attr.string(mandatory = True, doc = "Quarkus version."),
         "_directory_indexes_patch": attr.label(default = Label("//quarkus/patches:directory_indexes.patch")),
+        "_test_session_patch": attr.label(default = Label("//quarkus/patches:test_session.patch")),
     },
     environ = ["REPIN"],
 )

@@ -1,5 +1,11 @@
 package com.clementguillot.quarkifier;
 
+import com.google.devtools.build.lib.worker.ProtoWorkerMessageProcessor;
+import com.google.devtools.build.lib.worker.WorkRequestHandler.WorkRequestCallback;
+import com.google.devtools.build.lib.worker.WorkRequestHandler.WorkRequestHandlerBuilder;
+import java.io.IOException;
+import java.util.Arrays;
+
 /**
  * Main entry point for Quarkifier CLI.
  *
@@ -13,8 +19,21 @@ public final class QuarkifierLauncher {
 
   private QuarkifierLauncher() {}
 
-  public static void main(String... args) {
+  public static void main(String... args) throws IOException {
     System.setProperty(JUL_MANAGER_PROPERTY, JBOSS_LOG_MANAGER);
+    if (Arrays.asList(args).contains("--persistent_worker")) {
+      try (var handler = new WorkRequestHandlerBuilder(new WorkRequestCallback((request, writer) -> {
+        var command = QuarkifierCommand.createCommandLine();
+        AssembleModelCommand assembler = command.getSubcommands().get("assemble-model").getCommand();
+        assembler.setInputDigests(request.getInputsList());
+        command.setOut(writer);
+        command.setErr(writer);
+        return command.execute(request.getArgumentsList().toArray(String[]::new));
+      }), System.err, new ProtoWorkerMessageProcessor(System.in, System.out)).build()) {
+        handler.processRequests();
+      }
+      return;
+    }
     int exitCode = QuarkifierCommand.createCommandLine().execute(args);
     System.exit(exitCode);
   }

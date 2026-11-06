@@ -1,0 +1,54 @@
+load("@rules_java//java:java_library.bzl", "java_library")
+load("@rules_java//java:java_test.bzl", "java_test")
+load("@rules_java//java:java_single_jar.bzl", "java_single_jar")
+
+exports_files([
+    "NativeFirstApplicationRequestTest.java",
+    "NativeSecondApplicationRequestTest.java",
+    "NativeTestLauncherTest.java",
+    "SessionConsoleCommand.java",
+    "GuestTestWorker.java",
+    "SessionQuarkusApplicationTest.java",
+    "SessionApplicationLifecycle.java",
+    "FirstApplicationRequestTest.java",
+    "FailedApplicationRequestTest.java",
+    "SecondApplicationRequestTest.java",
+])
+
+# Package the worker infrastructure as one runtime artifact. Its native Bazel
+# proto targets are not Maven application-model nodes.
+java_single_jar(
+    name = "worker_support",
+    testonly = True,
+    deps = [
+        "@bazel_worker_java//:worker_protocol_java_proto",
+        "@bazel_worker_java//src/main/java/com/google/devtools/build/lib/worker:work_request_handlers",
+        "@maven_test_worker//:com_github_stefanbirkner_system_lambda",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+java_library(
+    name = "session_console",
+    testonly = True,
+    srcs = ["SessionConsoleCommand.java"],
+    deps = ["@maven_3_40//:org_junit_platform_junit_platform_console_standalone"],
+)
+
+java_test(
+    name = "session_console_test",
+    srcs = ["SessionConsoleCommandTest.java"],
+    main_class = "org.junit.platform.console.ConsoleLauncher",
+    use_testrunner = False,
+    args = [
+        "execute",
+        "--select-class=com.clementguillot.quarkifier.testing.SessionConsoleCommandTest",
+        "--fail-if-no-tests",
+    ],
+    deps = [
+        ":session_console",
+        "@maven_3_40//:org_junit_jupiter_junit_jupiter",
+        "@maven_3_40//:org_junit_platform_junit_platform_console_standalone",
+    ],
+    visibility = ["//visibility:public"],
+)

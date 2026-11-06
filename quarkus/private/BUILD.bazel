@@ -20,6 +20,8 @@ exports_files([
     "model_assembly.bzl",
     "dev_launcher.sh.tpl",
     "test_launcher.sh.tpl",
+    "test_worker_launcher.sh.tpl",
+    "test_reports.sh",
     "quarkus_app_impl.bzl",
     "quarkus_dev_impl.bzl",
     "quarkus_test_impl.bzl",

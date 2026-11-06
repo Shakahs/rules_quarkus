@@ -180,7 +180,7 @@ def _canonical(entries, canonical):
             substituted.append(entry)
     return substituted
 
-def _write_artifact_paths_file(ctx, files):
+def _write_artifact_paths_file(ctx, files, replacements = {}):
     """Writes each model artifact's exec path beside its runfiles path, tab-separated.
 
     The model names its artifacts by exec path (model_assembly.bzl writes `File.path`),
@@ -193,12 +193,13 @@ def _write_artifact_paths_file(ctx, files):
     Args:
         ctx: Rule context.
         files: Depset of every File the model may name.
+        replacements: Runtime replacement artifacts keyed by original exec path.
 
     Returns:
         The declared output File.
     """
     output = ctx.actions.declare_file(ctx.label.name + "_artifact_paths.txt")
-    lines = [file.path + "\t" + file.short_path for file in files.to_list()]
+    lines = [file.path + "\t" + replacements.get(file.path, file).short_path for file in files.to_list()]
     ctx.actions.write(output = output, content = "\n".join(lines) + "\n")
     return output
 
@@ -246,7 +247,8 @@ def _test_impl(ctx, integration):
     conditional_classpath = collect_runtime_classpath([single_transitioned_target(ctx.attr.conditional_deps)])
     deploy_classpath = collect_deployment_classpath(single_transitioned_target(ctx.attr.deployment_deps), ctx.attr.deps)
     model_parts = application_model_parts(ctx.attr.deps, runtime_classpath, deploy_classpath, [dep.label for dep in ctx.attr.model_private_deps])
-    model = assemble_model_from_parts(ctx, ctx.label.name, model_parts, conditional_classpath, "test")
+    application_name = ctx.attr.deps[0].label.name if ctx.attr.reuse_runtime else ctx.label.name
+    model = ctx.actions.declare_file(ctx.label.name + ".quarkus-bazel-model-v1.json")
 
     # Runtime classpath (for both JUnit -cp and quarkifier --application-classpath)
     # and the user-built jars used for test discovery and test-time model path
@@ -256,6 +258,14 @@ def _test_impl(ctx, integration):
     # Extension runtime jars are excluded from direct_jars because they are not
     # local application outputs.
     canonical = _canonical_dep_classes(ctx)
+    lifecycle_replacements = {}
+    if ctx.file.session_lifecycle:
+        original_jars = ctx.attr.session_lifecycle_original[JavaInfo].runtime_output_jars
+        if len(original_jars) != 1:
+            fail("The Quarkus JUnit lifecycle replacement requires exactly one original JAR")
+        lifecycle_replacements[original_jars[0].path] = ctx.file.session_lifecycle
+        canonical.replace[original_jars[0].path] = [ctx.file.session_lifecycle]
+        canonical.files.append(ctx.file.session_lifecycle)
     cp_file = write_runfiles_paths_file(ctx, "_cp.txt", _canonical(runtime_classpath.to_list(), canonical), ":")
     declared_build_properties = ctx.attr.build_properties if not integration else {}
     ext_rt_jars = collect_extension_runtime_jars(ctx.attr.deps)
@@ -264,11 +274,13 @@ def _test_impl(ctx, integration):
         direct = ctx.files.deployment_artifacts + canonical.files,
         transitive = [model_parts.model_artifacts, runtime_classpath, conditional_classpath, deploy_classpath],
     )
-    artifact_paths_file = _write_artifact_paths_file(ctx, model_artifacts)
+    artifact_paths_file = _write_artifact_paths_file(ctx, model_artifacts, lifecycle_replacements)
 
     tool_jar = ctx.file.quarkifier_tool
     java_runtime = ctx.attr._java_runtime[java_common.JavaRuntimeInfo]
     coverage_enabled = ctx.configuration.coverage_enabled and not integration
+    if ctx.attr.reuse_runtime and (integration or coverage_enabled):
+        fail("reuse_runtime currently requires a Quarkus unit/in-process test without coverage")
     coverage_jars_file = None
     coverage_files = []
     coverage_runfiles = None
@@ -290,7 +302,7 @@ def _test_impl(ctx, integration):
         template = ctx.file._launcher_template,
         output = launcher,
         substitutions = {
-            "%{app_name}": ctx.label.name,
+            "%{app_name}": application_name,
             "%{artifact_paths_file}": artifact_paths_file.short_path,
             "%{artifact_path}": integration_artifact.artifact_path if integration else "",
             "%{artifact_type}": integration_artifact.artifact_type if integration else "",
@@ -310,11 +322,13 @@ def _test_impl(ctx, integration):
             "%{test_kind}": "integration" if integration else "quarkus",
             "%{tool_jar}": tool_jar.short_path,
             "%{workspace}": ctx.workspace_name,
+            "%{guest_test_worker}": ctx.file.guest_test_worker.short_path if ctx.file.guest_test_worker else "",
+            "%{reports_helper}": ctx.file._reports_helper.short_path,
         },
         is_executable = True,
     )
 
-    direct_runfiles = [cp_file, direct_jars_file, artifact_paths_file, model, tool_jar] + coverage_files
+    direct_runfiles = [cp_file, direct_jars_file, artifact_paths_file, model, tool_jar, ctx.file._reports_helper] + coverage_files
     if coverage_jars_file:
         direct_runfiles.append(coverage_jars_file)
     if integration:
@@ -330,6 +344,60 @@ def _test_impl(ctx, integration):
         for data in ctx.attr.data
     ])
     runfiles = runfiles.merge(data_runfiles)
+
+    runtime_key = None
+    if ctx.attr.reuse_runtime:
+        if not ctx.file.guest_test_worker or not ctx.file.session_lifecycle:
+            fail("reuse_runtime requires the worker and session lifecycle supplied by quarkus_test")
+        worker_inputs = depset(
+            [tool_jar, ctx.file.guest_test_worker, ctx.file._launcher_template, ctx.file._worker_launcher_template, ctx.file._reports_helper] + _canonical(runtime_classpath.to_list(), canonical),
+            transitive = [java_runtime.files, data_runfiles.files],
+        )
+        model_candidates = ctx.actions.declare_file(ctx.label.name + ".runtime-model-artifacts.txt")
+        ctx.actions.write(model_candidates, "\n".join([
+            file.path + "\t" + lifecycle_replacements.get(file.path, file).short_path + "=" + ("D:" if lifecycle_replacements.get(file.path, file).is_directory else "F:") + lifecycle_replacements.get(file.path, file).path
+            for file in model_artifacts.to_list()
+        ]) + "\n")
+        configuration = ctx.actions.declare_file(ctx.label.name + ".runtime-configuration.json")
+        ctx.actions.write(configuration, json.encode({
+            "buildProperties": declared_build_properties,
+            "classpath": [file.short_path for file in _canonical(runtime_classpath.to_list(), canonical)],
+            "environment": environment,
+            "javaExecutable": java_runtime.java_executable_runfiles_path,
+            "jvmFlags": ctx.attr.jvm_flags,
+        }))
+        required = ctx.actions.declare_file(ctx.label.name + ".runtime-required-inputs.txt")
+        ctx.actions.write(required, "@configuration\tF:" + configuration.path + "\n" + "\n".join([
+            file.short_path + "\t" + ("D:" if file.is_directory else "F:") + file.path
+            for file in worker_inputs.to_list()
+        ]) + "\n")
+        identity = ctx.actions.declare_file(ctx.label.name + ".runtime-key")
+        runtime_key = struct(
+            output = identity,
+            required = required,
+            model_inputs = model_candidates,
+            inputs = depset([required, model_candidates, configuration], transitive = [worker_inputs, model_artifacts]),
+        )
+        worker_launcher = ctx.actions.declare_file(ctx.label.name + "_worker_test.sh")
+        ctx.actions.expand_template(
+            template = ctx.file._worker_launcher_template,
+            output = worker_launcher,
+            is_executable = True,
+            substitutions = {
+                "%{identity}": identity.short_path,
+                "%{runfiles_env}": "\n".join(runfiles_env),
+                "%{launcher}": launcher.short_path,
+                "%{worker_jar}": ctx.file.guest_test_worker.short_path,
+                "%{reports_helper}": ctx.file._reports_helper.short_path,
+                "%{java_home}": java_runtime.java_home_runfiles_path,
+                "%{workspace}": ctx.workspace_name,
+                "%{test_args}": _build_test_args(ctx.attr.test_packages, ctx.attr.test_classes, ctx.attr.fail_if_no_tests, ctx.attr.fail_fast, False),
+            },
+        )
+        runfiles = runfiles.merge(ctx.runfiles(files = [identity, launcher, ctx.file.guest_test_worker]))
+        launcher = worker_launcher
+
+    assemble_model_from_parts(ctx, ctx.label.name, model_parts, conditional_classpath, "test", application_name = application_name, output = model, runtime_key = runtime_key)
 
     providers = [
         DefaultInfo(executable = launcher, runfiles = runfiles),
@@ -361,6 +429,10 @@ def _quarkus_integration_test_impl(ctx):
 def _test_attrs(integration = False):
     dependency_cfg = disable_coverage_transition if integration else "target"
     attrs = {
+        "reuse_runtime": attr.bool(doc = "Reuse a compatible guest-local JVM and Quarkus application when available."),
+        "guest_test_worker": attr.label(allow_single_file = [".jar"]),
+        "_worker_launcher_template": attr.label(default = Label("//quarkus/private:test_worker_launcher.sh.tpl"), allow_single_file = True),
+        "_reports_helper": attr.label(default = Label("//quarkus/private:test_reports.sh"), allow_single_file = True),
         "conditional_catalog": attr.label(allow_single_file = [".json"], mandatory = True),
         "data": attr.label_list(
             allow_files = True,
@@ -428,6 +500,11 @@ def _test_attrs(integration = False):
             mandatory = True,
             doc = "Internal runtime resolver graph catalog (set by macro).",
         ),
+        "session_lifecycle": attr.label(
+            allow_single_file = [".jar"],
+            doc = "Internal opt-in Quarkus launcher-session lifecycle implementation.",
+        ),
+        "session_lifecycle_original": attr.label(providers = [JavaInfo]),
         "quarkus_version": attr.string(doc = "Quarkus version (set by macro)."),
         "test_classes": attr.string_list(
             doc = "Fully-qualified test class names to run (--select-class).",
@@ -479,6 +556,7 @@ quarkus_test = rule(
     implementation = _quarkus_test_impl,
     test = True,
     provides = [QuarkusContinuousTestInfo],
+    exec_groups = {"model_assembly": exec_group()},
     attrs = _test_attrs(),
     doc = """\
 Internal rule — use quarkus_test() macro from @rules_quarkus//quarkus:defs.bzl instead.

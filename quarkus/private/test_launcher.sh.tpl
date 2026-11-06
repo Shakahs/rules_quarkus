@@ -1,6 +1,19 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
+# A direct launcher always starts a fresh runtime. The persistent wrapper records
+# its own result; its background server must not overwrite that action's evidence.
+if [ -z "${RULES_QUARKUS_WORKER_ENDPOINT:-}" ]; then
+  if [ -n "${TEST_UNDECLARED_OUTPUTS_DIR:-}" ]; then
+    mkdir -p "$TEST_UNDECLARED_OUTPUTS_DIR"
+    printf 'reused: false\nresult: reuse-disabled\n' >"$TEST_UNDECLARED_OUTPUTS_DIR/runtime-reuse.txt"
+  fi
+  if [ -n "${TEST_UNDECLARED_OUTPUTS_ANNOTATIONS_DIR:-}" ]; then
+    mkdir -p "$TEST_UNDECLARED_OUTPUTS_ANNOTATIONS_DIR"
+    printf 'runtime-reuse.txt\nreused: false\nresult: reuse-disabled\n' >"$TEST_UNDECLARED_OUTPUTS_ANNOTATIONS_DIR/runtime-reuse.part"
+  fi
+fi
+
 # Resolve runfiles directory
 if [ -z "${RUNFILES_DIR:-}" ]; then
   if [ -z "${TEST_SRCDIR:-}" ]; then
@@ -257,45 +270,7 @@ REPORTS_DIR=$(mktemp -d "$TEST_TMPDIR/junit-console-reports.XXXXXX")
 # one XML_OUTPUT_FILE, so wrap those trusted documents in a testsuites root.
 # This report is diagnostic output only; its contents never determine the test
 # exit code.
-_write_bazel_test_xml() {
-  local output="$1"
-  local reports_dir="$2"
-  local report_list
-  local tmp_output="${output}.tmp.$$"
-  local merge_failed=0
-
-  report_list=$(mktemp "$TEST_TMPDIR/junit-report-list.XXXXXX")
-  if ! find "$reports_dir" -maxdepth 1 -type f -name 'TEST-*.xml' -print |
-      LC_ALL=C sort > "$report_list"; then
-    rm -f "$report_list"
-    return 1
-  fi
-  if [ ! -s "$report_list" ]; then
-    rm -f "$report_list"
-    return 1
-  fi
-
-  mkdir -p "$(dirname "$output")"
-  {
-    printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>'
-    printf '%s\n' '<testsuites>'
-    while IFS= read -r report; do
-      # JUnit emits a single XML declaration on the first line of every file.
-      if ! tail -n +2 "$report"; then
-        merge_failed=1
-        break
-      fi
-    done < "$report_list"
-    printf '%s\n' '</testsuites>'
-  } > "$tmp_output"
-  rm -f "$report_list"
-
-  if [ "$merge_failed" -ne 0 ]; then
-    rm -f "$tmp_output"
-    return 1
-  fi
-  mv "$tmp_output" "$output"
-}
+source "${WORKSPACE_DIR}/%{reports_helper}"
 
 # Bazel instruments local jars before the test starts. Its runner jar is used
 # only for the matching offline JaCoCo runtime; ConsoleLauncher remains main.
@@ -357,12 +332,23 @@ JAVA_ARGS_FILE=$(mktemp "$TEST_TMPDIR/java-args.XXXXXX")
 {
   printf '%s\n' "-cp"
   printf '"'
+  if [ -n "${RULES_QUARKUS_WORKER_ENDPOINT:-}" ]; then
+    printf '%s:' "${WORKSPACE_DIR}/%{guest_test_worker}" | _argfile_escape
+  fi
   if [ "$COVERAGE_ENABLED" = "true" ]; then
     printf '%s:' "$JACOCO_RUNNER" | _argfile_escape
   fi
   _argfile_escape < "$MODEL_APP_CP_FILE"
   printf '"\n'
 } > "$JAVA_ARGS_FILE"
+
+TEST_MAIN=(org.junit.platform.console.ConsoleLauncher)
+TEST_REQUEST_ARGS=($TEST_ARGS "--reports-dir=$REPORTS_DIR")
+if [ -n "${RULES_QUARKUS_WORKER_ENDPOINT:-}" ]; then
+  TEST_JVM_ARGS+=("-Drules.quarkus.test.reuse-application=true" "--add-opens=java.base/java.util=ALL-UNNAMED")
+  TEST_MAIN=(com.clementguillot.quarkifier.testing.runtime.GuestTestWorker)
+  TEST_REQUEST_ARGS=(serve "$RULES_QUARKUS_WORKER_ENDPOINT")
+fi
 
 (cd "$TEST_PROJECT_DIR" && "$JAVA" "@$JAVA_ARGS_FILE" \
   --add-opens=java.base/java.lang=ALL-UNNAMED \
@@ -374,9 +360,8 @@ JAVA_ARGS_FILE=$(mktemp "$TEST_TMPDIR/java-args.XXXXXX")
   -Dquarkus.package.jar.type=fast-jar \
   "${TEST_JVM_ARGS[@]}" \
   %{jvm_flags} \
-  org.junit.platform.console.ConsoleLauncher \
-  $TEST_ARGS \
-  --reports-dir="$REPORTS_DIR")
+  "${TEST_MAIN[@]}" \
+  "${TEST_REQUEST_ARGS[@]}")
 FINAL_EXIT=$?
 
 rm -f "$JAVA_ARGS_FILE" "$MODEL_APP_CP_FILE"

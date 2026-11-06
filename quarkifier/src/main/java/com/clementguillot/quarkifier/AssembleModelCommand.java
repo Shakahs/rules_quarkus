@@ -6,6 +6,7 @@ import com.clementguillot.quarkifier.model.transport.BazelApplicationModelExcept
 import com.clementguillot.quarkifier.model.transport.BazelApplicationModelWriter;
 import com.clementguillot.quarkifier.model.transport.BazelModelInputReader;
 import com.clementguillot.quarkifier.model.transport.BazelModelInputs.TargetFragment;
+import com.google.devtools.build.lib.worker.WorkerProtocol.Input;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -136,6 +137,21 @@ public final class AssembleModelCommand implements Callable<Integer> {
   @Option(names = "--output", required = true)
   private Path output;
 
+  @Option(names = "--runtime-key-output", description = "Runtime key from Bazel worker input digests.")
+  private Path runtimeKeyOutput;
+
+  @Option(names = "--runtime-required-inputs", description = "Required runtime path mappings.")
+  private Path runtimeRequiredInputs;
+
+  @Option(names = "--runtime-model-inputs", description = "Model artifact path mappings.")
+  private Path runtimeModelInputs;
+
+  private List<Input> inputDigests = List.of();
+
+  public void setInputDigests(List<Input> inputs) {
+    inputDigests = List.copyOf(inputs);
+  }
+
   @Override
   public Integer call() throws IOException {
     BazelApplicationModel.Mode parsedMode;
@@ -173,6 +189,20 @@ public final class AssembleModelCommand implements Callable<Integer> {
                 producerVersion,
                 testApplication));
     BazelApplicationModelWriter.write(model, output);
+    if (runtimeKeyOutput != null) {
+      var required = new LinkedHashMap<>(readMappings(runtimeRequiredInputs, "runtime input"));
+      Map<String, String> replacements = readMappings(runtimeModelInputs, "model input");
+      for (String path : model.nodes().stream().flatMap(node -> node.paths().stream()).distinct().toList()) {
+        String replacement = replacements.get(path);
+        if (replacement == null) {
+          throw new IOException("Missing runtime mapping for " + path);
+        }
+        String[] fields = replacement.split("=", 2);
+        required.putIfAbsent(fields[0], fields[1]);
+      }
+      Files.writeString(runtimeKeyOutput,
+          BazelRuntimeKey.calculateRuntimeKey(inputDigests, required, Files.readString(output)) + "\n");
+    }
     return 0;
   }
 
