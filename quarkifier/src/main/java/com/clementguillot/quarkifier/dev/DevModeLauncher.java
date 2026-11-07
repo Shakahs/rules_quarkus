@@ -14,13 +14,17 @@ import io.quarkus.bootstrap.app.QuarkusBootstrap;
 import io.quarkus.bootstrap.model.ApplicationModel;
 import io.quarkus.deployment.dev.DevModeContext;
 import io.quarkus.deployment.dev.DevModeMain;
+import io.quarkus.deployment.dev.IsolatedTestModeMain;
 import io.quarkus.maven.dependency.ResolvedDependency;
 import io.quarkus.paths.PathList;
+import com.clementguillot.quarkifier.file.VirtualThreadFileOperations;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.ObjectOutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -28,8 +32,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.StructuredTaskScope;
+import java.util.concurrent.StructuredTaskScope.Subtask;
 import java.util.jar.Attributes;
 import java.util.jar.Manifest;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
@@ -87,55 +95,89 @@ public final class DevModeLauncher {
       BazelApplicationModel continuousTestModel)
       throws AugmentationException {
     try {
-      var modules = new ArrayList<>(DevSession.modules(explicitModel, config.artifactPaths()));
-      if (continuousTestModel != null) {
-        if (!continuousTestModel.applicationId().equals(explicitModel.applicationId())) {
-          throw new AugmentationException(
-              "The continuous tests test "
-                  + continuousTestModel.applicationId()
-                  + ", not the dev application "
-                  + explicitModel.applicationId());
-        }
-        modules.addAll(
-            DevSession.testModules(continuousTestModel, modules, config.artifactPaths()));
+      if (continuousTestModel != null
+          && !continuousTestModel.applicationId().equals(explicitModel.applicationId())) {
+        throw new AugmentationException(
+            "The continuous tests test "
+                + continuousTestModel.applicationId()
+                + ", not the dev application "
+                + explicitModel.applicationId());
       }
+      List<DevSession.Module> modules =
+          DevSession.sessionModules(explicitModel, continuousTestModel, config.artifactPaths());
       DevSession session = DevSession.start(sessionRoot(config), modules);
-      ApplicationModel appModel =
-          ExplicitApplicationModelBuilder.build(
-              explicitModel,
-              config.artifactPaths(),
-              new ExplicitApplicationModelBuilder.DevSessionPaths(
-                  session.classPaths(), session.writeHookJar()));
-      // The tests read the session's directories as the application does. The hook belongs to
-      // the dev application alone: the tests run inside it.
-      ApplicationModel testModel =
-          continuousTestModel == null
-              ? null
-              : ExplicitApplicationModelBuilder.build(
-                  continuousTestModel,
-                  config.artifactPaths(),
-                  new ExplicitApplicationModelBuilder.DevSessionPaths(session.classPaths(), null));
+      ApplicationModel appModel;
+      ApplicationModel testModel;
+      // The dev application's model and the continuous tests' are built at once.
+      try (var modelBuilds = StructuredTaskScope.<ApplicationModel>open()) {
+        Subtask<ApplicationModel> appModelBuild =
+            modelBuilds.fork(
+                () ->
+                    ExplicitApplicationModelBuilder.build(
+                        explicitModel,
+                        config.artifactPaths(),
+                        new ExplicitApplicationModelBuilder.DevSessionPaths(
+                            session.classPaths(), session.writeHookJar())));
+        // The tests read the session's directories as the application does. The hook belongs to
+        // the dev application alone: the tests run inside it.
+        Subtask<ApplicationModel> testModelBuild =
+            continuousTestModel == null
+                ? null
+                : modelBuilds.fork(
+                    () ->
+                        ExplicitApplicationModelBuilder.build(
+                            continuousTestModel,
+                            config.artifactPaths(),
+                            new ExplicitApplicationModelBuilder.DevSessionPaths(
+                                session.classPaths(), null)));
+        VirtualThreadFileOperations.joinFileOperations(modelBuilds);
+        appModel = appModelBuild.get();
+        testModel = testModelBuild == null ? null : testModelBuild.get();
+      }
       ContinuousTests tests =
           testModel == null ? null : ContinuousTests.inSession(session, appModel, testModel);
       DevModeContext context = buildDevModeContext(config, appModel, tests);
 
-      // Ensure the target directory exists — Quarkus writes build-metrics.json there.
-      // In a Bazel workspace this directory doesn't exist by default (unlike Maven's target/).
-      Files.createDirectories(Path.of(context.getApplicationRoot().getTargetDir()));
-
       // AppModelSerializerImpl is version-specific; each supported minor writes the format its
       // ApplicationModelSerializer reads back in the dev JVM.
       AppModelSerializerStrategy serializer = new AppModelSerializerImpl();
-      Path serializedModel = serializer.serialize(appModel);
-      Path serializedTestModel = testModel == null ? null : serializer.serialize(testModel);
-
-      // Dev jar mirrors Maven's DevMojo / DevModeCommandLineBuilder.
-      Path devJar = createDevJar(context, config, appModel);
-      // Mirror the project files before Quarkus performs its initial scan. Starting the child
-      // first creates a race where the application can boot with the previous session's files.
+      Path serializedModel = session.root().resolve("application-model.json");
+      Path serializedTestModel =
+          testModel == null ? null : session.root().resolve("test-application-model.json");
       ProjectFileMirror projectFiles = new ProjectFileMirror(config.projectFiles());
-      if (!projectFiles.isEmpty()) {
-        projectFiles.mirror();
+      Path devJar;
+      // The child's files are written at once: the target directory, the serialized models, the
+      // dev jar and the mirrored project files.
+      try (var launchFiles = StructuredTaskScope.<Path>open()) {
+        // Quarkus writes build-metrics.json to the target directory, which a Bazel workspace,
+        // unlike Maven's target/, does not have.
+        launchFiles.fork(
+            () -> Files.createDirectories(Path.of(context.getApplicationRoot().getTargetDir())));
+        launchFiles.fork(
+            () -> {
+              serializer.serialize(appModel, serializedModel);
+              return serializedModel;
+            });
+        if (testModel != null) {
+          launchFiles.fork(
+              () -> {
+                serializer.serialize(testModel, serializedTestModel);
+                return serializedTestModel;
+              });
+        }
+        // Dev jar mirrors Maven's DevMojo / DevModeCommandLineBuilder.
+        Subtask<Path> devJarCreation = launchFiles.fork(() -> createDevJar(context, config, appModel));
+        // Mirror the project files before Quarkus performs its initial scan. Starting the child
+        // first creates a race where the application can boot with the previous session's files.
+        if (!projectFiles.isEmpty()) {
+          launchFiles.fork(
+              () -> {
+                projectFiles.mirror();
+                return null;
+              });
+        }
+        VirtualThreadFileOperations.joinFileOperations(launchFiles);
+        devJar = devJarCreation.get();
       }
       BazelFileWatcher watcher = startWatcherIfConfigured(config, projectFiles, session);
       Process process = null;
@@ -245,7 +287,8 @@ public final class DevModeLauncher {
       Path serializedModel,
       Path serializedTestModel,
       Path devJar,
-      Path sessionRoot) {
+      Path sessionRoot)
+      throws IOException {
     List<String> cmd = new ArrayList<>();
     cmd.add(System.getProperty("java.home") + "/bin/java");
     // Declared build properties and the tests' flags come first so every launcher-owned
@@ -264,6 +307,7 @@ public final class DevModeLauncher {
               + "="
               + serializedTestModel.toAbsolutePath());
     }
+    cmd.add("-XX:+UseCompactObjectHeaders");
     cmd.add("-Djava.util.logging.manager=org.jboss.logmanager.LogManager");
     cmd.add("-D" + GenerationSwitch.SESSION_PROPERTY + "=" + sessionRoot.toAbsolutePath());
     // Required for jboss-threads on Java 24+
@@ -281,10 +325,25 @@ public final class DevModeLauncher {
   }
 
   /** The class-change agent jar among the core deployment jars, if the closure has one. */
-  private static Optional<Path> classChangeAgent(QuarkifierConfig config) {
+  private static Optional<Path> classChangeAgent(QuarkifierConfig config) throws IOException {
+    Map<Path, MavenCoordinateParser.Coordinates> coordinates =
+        parseCoordinates(config.coreDeploymentClasspath());
     return config.coreDeploymentClasspath().stream()
-        .filter(jar -> isClassChangeAgent(MavenCoordinateParser.parse(jar)))
+        .filter(jar -> isClassChangeAgent(coordinates.get(jar)))
         .findFirst();
+  }
+
+  /**
+   * The Maven coordinates of each of {@code jars}, each parsed on a virtual thread of its own
+   * ({@link VirtualThreadFileOperations}): parsing resolves the jar's links, and reads a jar whose
+   * path has no Maven layout.
+   */
+  private static Map<Path, MavenCoordinateParser.Coordinates> parseCoordinates(
+      Collection<Path> jars) throws IOException {
+    var coordinates = new ConcurrentHashMap<Path, MavenCoordinateParser.Coordinates>();
+    VirtualThreadFileOperations.applyToEachFile(
+        Set.copyOf(jars), jar -> coordinates.put(jar, MavenCoordinateParser.parse(jar)));
+    return Map.copyOf(coordinates);
   }
 
   private static boolean isClassChangeAgent(MavenCoordinateParser.Coordinates coords) {
@@ -351,33 +410,63 @@ public final class DevModeLauncher {
    * #devProcessCommand}), which already places it on the system class path.
    */
   // Visible for testing
-  static String buildManifestClassPath(QuarkifierConfig config, ApplicationModel appModel) {
+  static String buildManifestClassPath(QuarkifierConfig config, ApplicationModel appModel)
+      throws IOException {
+    return systemClassPath(config.applicationClasspath(), config.coreDeploymentClasspath(), appModel)
+        .stream()
+        .map(jar -> jar.toAbsolutePath().toUri().toString())
+        .collect(Collectors.joining(" "));
+  }
+
+  /**
+   * The jars of the dev jar's {@code Class-Path}, in order, as {@link
+   * #buildManifestClassPath(QuarkifierConfig, ApplicationModel)} describes them.
+   *
+   * @param applicationClasspath the application's artifacts, whose copy of a core deployment jar
+   *     replaces it
+   * @param coreDeploymentClasspath the core deployment jars
+   * @param appModel the application model, which marks the parent-first runtime artifacts
+   * @return the system class path's jars
+   * @throws IOException if a jar's coordinates cannot be parsed
+   */
+  public static List<Path> systemClassPath(
+      List<Path> applicationClasspath,
+      List<Path> coreDeploymentClasspath,
+      ApplicationModel appModel)
+      throws IOException {
+    // Every jar's coordinates are parsed at once: the application's, the core deployment jars and
+    // the parent-first artifacts'.
+    Map<Path, MavenCoordinateParser.Coordinates> coordinates =
+        parseCoordinates(
+            Stream.of(applicationClasspath, coreDeploymentClasspath, parentFirstJars(appModel))
+                .flatMap(List::stream)
+                .toList());
     Map<String, Path> appCpByArtifactId = new LinkedHashMap<>();
-    for (Path jar : config.applicationClasspath()) {
-      appCpByArtifactId.put(MavenCoordinateParser.parse(jar).artifactId(), jar);
+    for (Path jar : applicationClasspath) {
+      appCpByArtifactId.put(coordinates.get(jar).artifactId(), jar);
     }
 
-    StringBuilder classPath = new StringBuilder();
+    var classPath = new ArrayList<Path>();
     Set<String> addedToManifest = new HashSet<>();
-    for (Path jar : config.coreDeploymentClasspath()) {
-      var coords = MavenCoordinateParser.parse(jar);
+    for (Path jar : coreDeploymentClasspath) {
+      var coords = coordinates.get(jar);
       if (addedToManifest.contains(coords.artifactId()) || isClassChangeAgent(coords)) {
         continue;
       }
-      Path effectiveJar = appCpByArtifactId.getOrDefault(coords.artifactId(), jar);
-      classPath.append(effectiveJar.toAbsolutePath().toUri()).append(' ');
+      classPath.add(appCpByArtifactId.getOrDefault(coords.artifactId(), jar));
       addedToManifest.add(coords.artifactId());
     }
 
-    for (Path jar : collectParentFirstRuntimeJars(config, appModel)) {
-      var coords = MavenCoordinateParser.parse(jar);
+    for (Path jar :
+        collectParentFirstRuntimeJars(coreDeploymentClasspath, appModel, coordinates)) {
+      var coords = coordinates.get(jar);
       if (!addedToManifest.contains(coords.artifactId())) {
-        classPath.append(jar.toAbsolutePath().toUri()).append(' ');
+        classPath.add(jar);
         addedToManifest.add(coords.artifactId());
       }
     }
 
-    return classPath.toString().trim();
+    return List.copyOf(classPath);
   }
 
   /**
@@ -387,10 +476,35 @@ public final class DevModeLauncher {
    */
   // Visible for testing
   static List<Path> collectParentFirstRuntimeJars(
-      QuarkifierConfig config, ApplicationModel appModel) {
+      QuarkifierConfig config, ApplicationModel appModel) throws IOException {
+    return collectParentFirstRuntimeJars(
+        config.coreDeploymentClasspath(),
+        appModel,
+        parseCoordinates(config.coreDeploymentClasspath()));
+  }
+
+  /** The jars of every parent-first dependency of {@code appModel}, the core artifacts' among them. */
+  private static List<Path> parentFirstJars(ApplicationModel appModel) {
+    var jars = new ArrayList<Path>();
+    for (ResolvedDependency dependency : appModel.getDependencies()) {
+      if (dependency.isClassLoaderParentFirst()) {
+        for (Path path : dependency.getResolvedPaths()) {
+          if (path.toString().endsWith(".jar")) {
+            jars.add(path);
+          }
+        }
+      }
+    }
+    return jars;
+  }
+
+  private static List<Path> collectParentFirstRuntimeJars(
+      List<Path> coreDeploymentClasspath,
+      ApplicationModel appModel,
+      Map<Path, MavenCoordinateParser.Coordinates> coordinates) {
     Set<String> coreArtifactIds = new HashSet<>();
-    for (Path jar : config.coreDeploymentClasspath()) {
-      coreArtifactIds.add(MavenCoordinateParser.parse(jar).artifactId());
+    for (Path jar : coreDeploymentClasspath) {
+      coreArtifactIds.add(coordinates.get(jar).artifactId());
     }
 
     var parentFirstJars = new LinkedHashSet<Path>();
@@ -484,11 +598,54 @@ public final class DevModeLauncher {
     devBuildProperties(config)
         .forEach((k, v) -> context.getBuildSystemProperties().put((String) k, (String) v));
 
+    addModules(context, appModel, tests, projectRoot, config.appName());
+    return context;
+  }
+
+  /**
+   * Builds the {@link DevModeContext} of upstream's test mode ({@code quarkus:test}), as Maven's
+   * {@code TestMojo} and Gradle's {@code quarkusTest} configure it: {@link
+   * QuarkusBootstrap.Mode#CONTINUOUS_TEST} with {@link IsolatedTestModeMain} as the entry point. No
+   * application runs; the application module's tests run against {@code testModel}, which holds
+   * their dependencies, from the session's directories ({@code tests}).
+   *
+   * @param appName the application's display name
+   * @param projectRoot a writable Maven-layout project directory
+   * @param buildProperties the build system properties
+   * @param testModel the TEST application model over the session's directories
+   * @param tests the session's test directories
+   */
+  static DevModeContext buildTestModeContext(
+      String appName,
+      Path projectRoot,
+      Map<String, String> buildProperties,
+      ApplicationModel testModel,
+      ContinuousTests tests) {
+    var context = new DevModeContext();
+    context.setAbortOnFailedStart(true);
+    context.setLocalProjectDiscovery(false);
+    context.setMode(QuarkusBootstrap.Mode.CONTINUOUS_TEST);
+    context.setAlternateEntryPoint(IsolatedTestModeMain.class.getName());
+    context.setBaseName(appName);
+    context.setArgs(new String[0]);
+    context.setProjectDir(projectRoot.toAbsolutePath().toFile());
+    context.getBuildSystemProperties().putAll(buildProperties);
+    addModules(context, testModel, tests, projectRoot, appName);
+    return context;
+  }
+
+  /** Adds the application module and one module per reloadable workspace dependency. */
+  private static void addModules(
+      DevModeContext context,
+      ApplicationModel appModel,
+      ContinuousTests tests,
+      Path projectRoot,
+      String appName) {
     ResolvedDependency application = appModel.getAppArtifact();
     var applicationModule =
         moduleBuilder(
             application,
-            config.appName() != null ? config.appName() : application.getArtifactId(),
+            appName != null ? appName : application.getArtifactId(),
             projectRoot,
             // targetDir must be a child of projectRoot so that WorkspaceProcessor (which does
             // targetDir.getParent() to find the project root) shows the correct source tree.
@@ -523,7 +680,6 @@ public final class DevModeLauncher {
         context.getAdditionalModules().add(testUnit(module, classes, tests.trigger()).build());
       }
     }
-    return context;
   }
 
   /**

@@ -1,29 +1,34 @@
 package com.clementguillot.quarkifier.dev;
 
 import com.clementguillot.quarkifier.devhook.GenerationSwitch;
+import com.clementguillot.quarkifier.file.TabSeparatedManifestReader;
+import com.clementguillot.quarkifier.file.VirtualThreadFileOperations;
 import com.clementguillot.quarkifier.model.transport.BazelApplicationModel;
+import com.clementguillot.quarkifier.model.transport.DevModuleDeclaration;
 import io.quarkus.dev.spi.HotReplacementSetup;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystemException;
-import java.nio.file.FileVisitOption;
-import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
-import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.EnumSet;
+import java.util.Collection;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalInt;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.jar.JarOutputStream;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
 import org.jboss.logging.Logger;
@@ -73,14 +78,49 @@ public final class DevSession {
    */
   public record Module(String modelPath, String name, Path bazelDirectory) {}
 
+  /**
+   * The file of a generation recording the content digest of each file it was linked from, by
+   * {@code <module name>/<path in the module>}: what the next generation compares its files with.
+   */
+  private static final String GENERATION_FILE_DIGESTS = ".file-digests";
+
   private final Path root;
   private final List<Module> modules;
-  private int published;
-  private boolean copyWarned;
+  private final boolean copiesExpected;
 
-  private DevSession(Path root, List<Module> modules) {
+  /** Each module file's content digest, by {@code <model path>/<path in the module>}; or none. */
+  private final Map<String, String> moduleFileDigests;
+
+  private int published;
+  private final AtomicBoolean copyWarned = new AtomicBoolean();
+
+  private DevSession(
+      Path root, List<Module> modules, boolean copiesExpected, Map<String, String> moduleFileDigests) {
     this.root = root;
     this.modules = List.copyOf(modules);
+    this.copiesExpected = copiesExpected;
+    this.moduleFileDigests = Map.copyOf(moduleFileDigests);
+  }
+
+  /**
+   * The model paths of {@code model}'s dev modules, as the model holds them: the application, every
+   * reloadable workspace dependency, and the output directories of the application's test sources.
+   * Nothing is resolved, so this answers for a model whose artifacts are not present.
+   *
+   * @param model an application model
+   * @return the model paths, in model order
+   */
+  public static List<String> modulePaths(BazelApplicationModel model) {
+    var result = new ArrayList<String>();
+    for (BazelApplicationModel.Node node : model.nodes()) {
+      if (isModule(model, node)) {
+        result.add(singlePath(node));
+      }
+    }
+    if (model.mode() == BazelApplicationModel.Mode.TEST) {
+      result.addAll(testOutputDirectories(model));
+    }
+    return result;
   }
 
   /**
@@ -94,17 +134,105 @@ public final class DevSession {
    */
   public static List<Module> modules(
       BazelApplicationModel model, Map<String, Path> artifactPaths) throws IOException {
-    var result = new ArrayList<Module>();
+    return resolveModules(moduleDeclarations(model), artifactPaths);
+  }
+
+  /**
+   * The dev modules of a session over {@code model}: its {@link #modules} and, with {@code
+   * testModel}, the {@link #testModules} its tests add to them, every module's directory resolved
+   * at once. A test-mode session's tests are its model's own.
+   *
+   * @param model the session's application model
+   * @param testModel the TEST model of the session's tests, whose application is {@code model}'s,
+   *     or {@code null} for none
+   * @param artifactPaths each model artifact path to the file holding it here
+   * @throws IOException if a module's directory cannot be resolved
+   */
+  public static List<Module> sessionModules(
+      BazelApplicationModel model,
+      BazelApplicationModel testModel,
+      Map<String, Path> artifactPaths)
+      throws IOException {
+    return resolveModules(sessionModuleDeclarations(model, testModel), artifactPaths);
+  }
+
+  /**
+   * The dev modules of a session over {@code model}, as {@link #sessionModules} gives them, before
+   * their directories are resolved. Nothing is read, so this answers for a model whose artifacts
+   * are not present.
+   *
+   * @param model the session's application model
+   * @param testModel the TEST model of the session's tests, whose application is {@code model}'s,
+   *     or {@code null} for none
+   * @throws IllegalStateException if a module does not have exactly one path
+   */
+  public static List<DevModuleDeclaration> sessionModuleDeclarations(
+      BazelApplicationModel model, BazelApplicationModel testModel) {
+    List<DevModuleDeclaration> devModules = moduleDeclarations(model);
+    var declarations = new ArrayList<>(devModules);
+    if (testModel != null) {
+      declarations.addAll(
+          testModuleDeclarations(
+              testModel,
+              devModules.stream().map(DevModuleDeclaration::modelPath).collect(Collectors.toSet()),
+              devModules.size()));
+    }
+    return List.copyOf(declarations);
+  }
+
+  /** The application's and every reloadable workspace dependency's module, in model order. */
+  private static List<DevModuleDeclaration> moduleDeclarations(BazelApplicationModel model) {
+    var result = new ArrayList<DevModuleDeclaration>();
     for (BazelApplicationModel.Node node : model.nodes()) {
-      if (!isModule(model, node)) {
+      if (isModule(model, node)) {
+        result.add(new DevModuleDeclaration(singlePath(node), moduleName(result.size(), node)));
+      }
+    }
+    return result;
+  }
+
+  /**
+   * The modules {@code testModel}'s tests add to the dev modules at {@code devPaths}: their test
+   * classes, then every workspace artifact only the tests reach, numbered from {@code number}.
+   */
+  private static List<DevModuleDeclaration> testModuleDeclarations(
+      BazelApplicationModel testModel, Set<String> devPaths, int number) {
+    var result = new ArrayList<DevModuleDeclaration>();
+    for (String output : testOutputDirectories(testModel)) {
+      result.add(new DevModuleDeclaration(output, TEST_CLASSES));
+    }
+    int next = number;
+    for (BazelApplicationModel.Node node : testModel.nodes()) {
+      if (testModel.applicationId().equals(node.id()) || !isModule(testModel, node)) {
         continue;
       }
       String modelPath = singlePath(node);
-      result.add(
-          new Module(
-              modelPath, moduleName(result.size(), node), bazelDirectory(modelPath, artifactPaths)));
+      if (!devPaths.contains(modelPath)) {
+        result.add(new DevModuleDeclaration(modelPath, moduleName(next++, node)));
+      }
     }
     return result;
+  }
+
+  /**
+   * The modules {@code declarations} name, each one's directory resolved on a virtual thread of its
+   * own.
+   *
+   * @param declarations the modules, in session order
+   * @param artifactPaths each model artifact path to the file holding it here
+   * @throws IOException if a module's directory cannot be resolved
+   */
+  public static List<Module> resolveModules(
+      List<DevModuleDeclaration> declarations, Map<String, Path> artifactPaths)
+      throws IOException {
+    var result = new ArrayList<Module>(declarations.size());
+    VirtualThreadFileOperations.scatterAndGatherEachFile(
+        declarations,
+        declaration -> bazelDirectory(declaration.modelPath(), artifactPaths),
+        (declaration, directory) ->
+            result.add(new Module(declaration.modelPath(), declaration.name(), directory)));
+    // The session's subtasks read the modules at once.
+    return List.copyOf(result);
   }
 
   /**
@@ -125,41 +253,151 @@ public final class DevSession {
   public static List<Module> testModules(
       BazelApplicationModel testModel, List<Module> devModules, Map<String, Path> artifactPaths)
       throws IOException {
-    var devPaths = new HashSet<String>();
-    devModules.forEach(module -> devPaths.add(module.modelPath()));
-    var result = new ArrayList<Module>();
-    for (String output : testOutputDirectories(testModel)) {
-      result.add(new Module(output, TEST_CLASSES, bazelDirectory(output, artifactPaths)));
-    }
-    int number = devModules.size();
-    for (BazelApplicationModel.Node node : testModel.nodes()) {
-      if (testModel.applicationId().equals(node.id()) || !isModule(testModel, node)) {
-        continue;
-      }
-      String modelPath = singlePath(node);
-      if (devPaths.contains(modelPath)) {
-        continue;
-      }
-      result.add(
-          new Module(modelPath, moduleName(number++, node), bazelDirectory(modelPath, artifactPaths)));
-    }
-    return result;
+    return resolveModules(
+        testModuleDeclarations(
+            testModel,
+            devModules.stream().map(Module::modelPath).collect(Collectors.toSet()),
+            devModules.size()),
+        artifactPaths);
   }
 
   /** The output directories of the application's test sources in {@code testModel}. */
   private static List<String> testOutputDirectories(BazelApplicationModel testModel) {
-    String workspaceId =
-        testModel.nodes().stream()
-            .filter(node -> testModel.applicationId().equals(node.id()))
-            .findFirst()
-            .orElseThrow()
-            .workspaceModuleId();
+    String workspaceId = applicationWorkspaceModuleId(testModel);
     return testModel.workspaceModules().stream()
         .filter(module -> module.id().equals(workspaceId))
         .flatMap(module -> module.sourceSets().stream())
         .filter(sourceSet -> TEST_SOURCES.equals(sourceSet.classifier()))
         .flatMap(sourceSet -> sourceSet.outputDirectories().stream())
         .toList();
+  }
+
+  /**
+   * {@code testModel} with its application's test sources reduced to the output directories that
+   * hold one of {@code testClasses}.
+   *
+   * <p>A model whose test sources are every test target of a suite ({@code
+   * quarkus_test.test_application}) gives each target the suite's one module structure, but Quarkus's
+   * test discovery loads every {@code @QuarkusTest} class of the test classes it is given, and
+   * augments an application for each test profile among them, before it applies the run's class
+   * selection ({@code JunitTestRunner.discoverTestClasses}, {@code FacadeClassLoader}). A test
+   * action runs its own classes only, so its session's test classes are the test targets that hold
+   * them. The structure stays the suite's: {@link TestRuntimeSession#structureIdentity} names the
+   * test classes once, however many test targets they come from.
+   *
+   * @param testModel the action's TEST model
+   * @param testClasses the fully qualified names of the classes the action runs
+   * @param artifactPaths each model artifact path to the file holding it here
+   * @throws IOException if a test output directory cannot be resolved, or no test target holds one
+   *     of {@code testClasses}
+   */
+  public static BazelApplicationModel selectTestClassOutputs(
+      BazelApplicationModel testModel,
+      Collection<String> testClasses,
+      Map<String, Path> artifactPaths)
+      throws IOException {
+    // Each test target's class file of each selected class is looked for on a virtual thread of
+    // its own.
+    var candidates = new ArrayList<TestClassFile>();
+    for (String output : testOutputDirectories(testModel)) {
+      Path classes = artifactPaths.getOrDefault(output, Path.of(output));
+      for (String testClass : testClasses) {
+        candidates.add(
+            new TestClassFile(
+                output, testClass, classes.resolve(testClass.replace('.', '/') + ".class")));
+      }
+    }
+    Set<TestClassFile> heldClassFiles = ConcurrentHashMap.newKeySet();
+    VirtualThreadFileOperations.applyToEachFile(
+        candidates,
+        candidate -> {
+          if (Files.isRegularFile(candidate.file())) {
+            heldClassFiles.add(candidate);
+          }
+        });
+    Set<String> unheldClasses = new LinkedHashSet<>(testClasses);
+    Set<String> holdingOutputs = new HashSet<>();
+    for (TestClassFile held : heldClassFiles) {
+      unheldClasses.remove(held.testClass());
+      holdingOutputs.add(held.output());
+    }
+    if (!unheldClasses.isEmpty()) {
+      throw new IOException(
+          "No test target of the application's test sources holds the selected test classes "
+              + unheldClasses);
+    }
+    return withTestClassOutputs(testModel, holdingOutputs);
+  }
+
+  /**
+   * {@code testModel} with its application's test sources reduced to {@code testClassOutputs}, the
+   * output directories {@link #selectTestClassOutputs} selected.
+   *
+   * @param testModel the action's TEST model
+   * @param testClassOutputs the model paths of the selected test targets' output directories
+   */
+  public static BazelApplicationModel withTestClassOutputs(
+      BazelApplicationModel testModel, Collection<String> testClassOutputs) {
+    String workspaceId = applicationWorkspaceModuleId(testModel);
+    Set<String> holdingOutputs = Set.copyOf(testClassOutputs);
+    var workspaceModules = new ArrayList<BazelApplicationModel.WorkspaceModule>();
+    for (BazelApplicationModel.WorkspaceModule module : testModel.workspaceModules()) {
+      if (!module.id().equals(workspaceId)) {
+        workspaceModules.add(module);
+        continue;
+      }
+      var sourceSets = new ArrayList<BazelApplicationModel.SourceSet>();
+      for (BazelApplicationModel.SourceSet sourceSet : module.sourceSets()) {
+        if (!TEST_SOURCES.equals(sourceSet.classifier())) {
+          sourceSets.add(sourceSet);
+          continue;
+        }
+        List<String> selectedOutputs =
+            sourceSet.outputDirectories().stream().filter(holdingOutputs::contains).toList();
+        sourceSets.add(
+            new BazelApplicationModel.SourceSet(
+                sourceSet.classifier(),
+                sourceSet.sourceDirectories(),
+                sourceSet.resourceDirectories(),
+                selectedOutputs,
+                sourceSet.generatedSourceDirectories(),
+                sourceSet.generatedResourceDirectories()));
+      }
+      workspaceModules.add(
+          new BazelApplicationModel.WorkspaceModule(
+              module.id(),
+              module.bazelLabel(),
+              module.moduleDir(),
+              module.buildDir(),
+              module.buildFile(),
+              sourceSets,
+              module.directDependencyIds(),
+              module.dependencyConstraints(),
+              module.testClasspathExclusions(),
+              module.additionalTestClasspathElements(),
+              module.parentId()));
+    }
+    return new BazelApplicationModel(
+        testModel.schemaVersion(),
+        testModel.producer(),
+        testModel.quarkusVersion(),
+        testModel.mode(),
+        testModel.applicationId(),
+        testModel.nodes(),
+        workspaceModules,
+        testModel.platform());
+  }
+
+  /** Where test target {@code output} would hold the class file of {@code testClass}. */
+  private record TestClassFile(String output, String testClass, Path file) {}
+
+  /** The workspace module of {@code testModel}'s application. */
+  private static String applicationWorkspaceModuleId(BazelApplicationModel testModel) {
+    return testModel.nodes().stream()
+        .filter(node -> testModel.applicationId().equals(node.id()))
+        .findFirst()
+        .orElseThrow()
+        .workspaceModuleId();
   }
 
   private static String singlePath(BazelApplicationModel.Node node) {
@@ -205,14 +443,75 @@ public final class DevSession {
    * @throws IOException if the first generation cannot be linked
    */
   public static DevSession start(Path root, List<Module> modules) throws IOException {
-    deleteTree(root);
+    return start(root, modules, false);
+  }
+
+  /**
+   * Starts a session as {@link #start(Path, List)} does.
+   *
+   * @param copiesExpected whether the modules' directories are known to be on another file system
+   *     than the session, so that copying rather than linking them is no cause for a warning
+   */
+  public static DevSession start(Path root, List<Module> modules, boolean copiesExpected)
+      throws IOException {
+    return start(root, modules, copiesExpected, Map.of());
+  }
+
+  /**
+   * Starts a session as {@link #start(Path, List, boolean)} does, recording the content digest of
+   * each file of its first generation.
+   *
+   * @param moduleFileDigests each module file's content digest, as Bazel knows it, by {@code <model
+   *     path>/<path in the module>}: a later generation links a file whose digest is the same from
+   *     the generation before it without reading either copy
+   */
+  public static DevSession start(
+      Path root, List<Module> modules, boolean copiesExpected, Map<String, String> moduleFileDigests)
+      throws IOException {
+    VirtualThreadFileOperations.deleteTree(root);
     Files.createDirectories(root);
-    var session = new DevSession(root.toAbsolutePath().normalize(), modules);
+    var session =
+        new DevSession(
+            root.toAbsolutePath().normalize(), modules, copiesExpected, moduleFileDigests);
     Files.createDirectories(session.testTrigger());
     Files.createDirectories(session.noClasses());
     Path first = session.link(0).getFileName();
     Files.createSymbolicLink(session.root.resolve(GenerationSwitch.CURRENT), first);
     Files.createSymbolicLink(session.root.resolve(GenerationSwitch.READY), first);
+    return session;
+  }
+
+  /**
+   * Resumes the session another process started in {@code root}, to publish the next generations
+   * from {@code modules}: the same module names, built into directories of their own.
+   *
+   * @param root the session directory
+   * @param modules the dev modules, named as the session's are
+   * @param copiesExpected as for {@link #start(Path, List, boolean)}
+   * @return the session
+   * @throws IOException if the session has no published generation
+   */
+  public static DevSession resume(Path root, List<Module> modules, boolean copiesExpected)
+      throws IOException {
+    return resume(root, modules, copiesExpected, Map.of());
+  }
+
+  /**
+   * Resumes a session as {@link #resume(Path, List, boolean)} does, with the content digests of
+   * the modules' files ({@link #start(Path, List, boolean, Map)}).
+   */
+  public static DevSession resume(
+      Path root, List<Module> modules, boolean copiesExpected, Map<String, String> moduleFileDigests)
+      throws IOException {
+    var session =
+        new DevSession(
+            root.toAbsolutePath().normalize(), modules, copiesExpected, moduleFileDigests);
+    OptionalInt ready =
+        generationNumber(Files.readSymbolicLink(session.root.resolve(GenerationSwitch.READY)));
+    if (ready.isEmpty()) {
+      throw new IOException("Dev session " + root + " has no published generation");
+    }
+    session.published = ready.getAsInt();
     return session;
   }
 
@@ -306,74 +605,174 @@ public final class DevSession {
     Path generation = root.resolve(GENERATION_PREFIX + number);
     // The generation before, which publish() never prunes: the newest one Quarkus may have read.
     Path previous = number == 0 ? null : root.resolve(GENERATION_PREFIX + (number - 1));
-    deleteTree(generation);
-    for (Module module : modules) {
-      linkTree(
-          module.bazelDirectory(),
-          generation.resolve(module.name()),
-          previous == null ? null : previous.resolve(module.name()));
+    VirtualThreadFileOperations.deleteTree(generation);
+    Map<String, String> previousDigests =
+        previous == null ? Map.of() : readGenerationFileDigests(previous);
+    Map<String, String> generationDigests = new ConcurrentHashMap<>();
+    // Every module is listed in one listing of all their trees; files are kept in module order.
+    // A symbolic link in a module is followed: linking the link itself would lead back into
+    // Bazel's outputs.
+    List<VirtualThreadFileOperations.TreeListing> trees =
+        VirtualThreadFileOperations.listTrees(
+            modules.stream().map(Module::bazelDirectory).toList(), true);
+    // Modules that share a directory, as the continuous tests' class directories do, are merged
+    // into it: the first module's file is linked, and another module's file at the same path must
+    // have its content.
+    Set<Path> generationDirectories = new LinkedHashSet<>();
+    Set<Path> linkedFiles = new HashSet<>();
+    List<GenerationEntry> generationEntries = new ArrayList<>();
+    List<ModuleFile> mergedFiles = new ArrayList<>();
+    for (int index = 0; index < modules.size(); index++) {
+      Module module = modules.get(index);
+      Path source = module.bazelDirectory();
+      Path target = generation.resolve(module.name());
+      Path previousDirectory = previous == null ? null : previous.resolve(module.name());
+      for (Path directory : trees.get(index).directories()) {
+        Path generationDirectory = target.resolve(source.relativize(directory).toString());
+        if (generationDirectories.add(generationDirectory)) {
+          generationEntries.add(new GenerationDirectory(generationDirectory));
+        }
+      }
+      for (Path file : trees.get(index).files()) {
+        Path link = target.resolve(source.relativize(file).toString());
+        ModuleFile moduleFile = new ModuleFile(module, file, link, previousDirectory);
+        if (linkedFiles.add(link)) {
+          generationEntries.add(moduleFile);
+        } else {
+          mergedFiles.add(moduleFile);
+        }
+      }
+    }
+    // Each directory is created and each file linked on a virtual thread of its own; a file's
+    // thread creates the file's directory first, which tolerates the directory's own thread.
+    VirtualThreadFileOperations.applyToEachFile(
+        generationEntries,
+        entry -> {
+          switch (entry) {
+            case GenerationDirectory directory -> Files.createDirectories(directory.path());
+            case ModuleFile moduleFile -> {
+              Files.createDirectories(moduleFile.link().getParent());
+              linkFile(moduleFile, previousDigests, generationDigests);
+            }
+          }
+        });
+    VirtualThreadFileOperations.applyToEachFile(mergedFiles, DevSession::checkMergedFile);
+    if (!moduleFileDigests.isEmpty()) {
+      Files.write(
+          generation.resolve(GENERATION_FILE_DIGESTS),
+          new TreeMap<>(generationDigests)
+              .entrySet().stream().map(entry -> entry.getKey() + "\t" + entry.getValue()).toList(),
+          StandardCharsets.UTF_8);
     }
     return generation;
   }
 
+  /** What a new generation holds: a directory of a module, or a file linked from one. */
+  private sealed interface GenerationEntry permits GenerationDirectory, ModuleFile {}
+
+  /** A directory of a module, created in the new generation even when it holds no file. */
+  private record GenerationDirectory(Path path) implements GenerationEntry {}
+
+  /** The file digests {@code generation} recorded ({@link #GENERATION_FILE_DIGESTS}), or none. */
+  private static Map<String, String> readGenerationFileDigests(Path generation)
+      throws IOException {
+    Path record = generation.resolve(GENERATION_FILE_DIGESTS);
+    if (!Files.isRegularFile(record)) {
+      return Map.of();
+    }
+    var digests = new HashMap<String, String>();
+    for (Map.Entry<String, String> digest : TabSeparatedManifestReader.readEntries(record)) {
+      digests.put(digest.getKey(), digest.getValue());
+    }
+    return Map.copyOf(digests);
+  }
+
   /**
-   * Mirrors {@code source} into {@code target} with a hard link per file. A symbolic link in the
-   * source is followed: linking the link itself would lead back into Bazel's outputs.
+   * One file of a module and where the new generation holds it.
    *
-   * <p>Modules that share a directory, as the continuous tests' class directories do, are merged
-   * into it: a file another module already put there must have this one's content.
+   * @param module the module
+   * @param file the file in the module's Bazel directory
+   * @param link the file's path in the new generation
+   * @param previousDirectory the module's directory in the previous generation, or {@code null}
+   */
+  private record ModuleFile(Module module, Path file, Path link, Path previousDirectory)
+      implements GenerationEntry {
+
+    /** The file's path in its module. */
+    Path relative() {
+      return module.bazelDirectory().relativize(file);
+    }
+
+    /** The file itself, a symbolic link in the module followed. */
+    Path existing() throws IOException {
+      return Files.isSymbolicLink(file) ? file.toRealPath() : file;
+    }
+  }
+
+  /**
+   * Hard-links one module file into the new generation, on a virtual thread of its own ({@link
+   * VirtualThreadFileOperations}): the test-mode runtime's modules hold thousands of class files
+   * that must be copied out of the action's workspace one by one ({@link #linkOrCopy}).
    *
    * <p>A file with the content it had in the previous generation is linked from there instead.
    * Bazel writes a rebuilt target's whole class directory again, so every file of it is new to the
    * file system, but Quarkus tells a changed file by its modification time: linking the new copy
    * would present the whole target as changed, and a resource among it, the target's {@code
-   * beans.xml} say, restarts the application even when only one method body changed.
+   * beans.xml} say, restarts the application even when only one method body changed. A session
+   * given its files' digests ({@link #start(Path, List, boolean, Map)}) tells an unchanged file by
+   * the digest the previous generation recorded for it, reading neither copy.
    *
-   * @param previous the module's directory in the previous generation, or {@code null} for none
+   * @param previousDigests the file digests the previous generation recorded
+   * @param generationDigests where the new generation's file digests are collected
    */
-  private void linkTree(Path source, Path target, Path previous) throws IOException {
-    Files.walkFileTree(
-        source,
-        EnumSet.of(FileVisitOption.FOLLOW_LINKS),
-        Integer.MAX_VALUE,
-        new SimpleFileVisitor<>() {
-          @Override
-          public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs)
-              throws IOException {
-            Files.createDirectories(target.resolve(source.relativize(dir).toString()));
-            return FileVisitResult.CONTINUE;
-          }
+  private void linkFile(
+      ModuleFile moduleFile,
+      Map<String, String> previousDigests,
+      Map<String, String> generationDigests)
+      throws IOException {
+    if (!Files.isRegularFile(moduleFile.file())) {
+      throw new IOException("Not a regular file in a class directory: " + moduleFile.file());
+    }
+    Path relative = moduleFile.relative();
+    String generationFile = moduleFile.module().name() + "/" + relative;
+    String digest = moduleFileDigests.get(moduleFile.module().modelPath() + "/" + relative);
+    if (digest != null) {
+      generationDigests.put(generationFile, digest);
+    }
+    linkOrCopy(
+        unchanged(
+            moduleFile.existing(),
+            moduleFile.previousDirectory(),
+            relative,
+            digest,
+            previousDigests.get(generationFile)),
+        moduleFile.link());
+  }
 
-          @Override
-          public FileVisitResult visitFile(Path file, BasicFileAttributes attrs)
-              throws IOException {
-            if (!attrs.isRegularFile()) {
-              throw new IOException("Not a regular file in a class directory: " + file);
-            }
-            Path existing = Files.isSymbolicLink(file) ? file.toRealPath() : file;
-            Path link = target.resolve(source.relativize(file).toString());
-            if (Files.exists(link, LinkOption.NOFOLLOW_LINKS)) {
-              if (Files.mismatch(existing, link) != -1L) {
-                throw new IOException(
-                    "Two dev modules hold "
-                        + source.relativize(file)
-                        + " with different content; the second is "
-                        + existing);
-              }
-              return FileVisitResult.CONTINUE;
-            }
-            linkOrCopy(unchanged(existing, previous, source.relativize(file)), link);
-            return FileVisitResult.CONTINUE;
-          }
-        });
+  /** Checks that a merged module's file has the content another module put at its path. */
+  private static void checkMergedFile(ModuleFile moduleFile) throws IOException {
+    Path existing = moduleFile.existing();
+    if (Files.mismatch(existing, moduleFile.link()) != -1L) {
+      throw new IOException(
+          "Two dev modules hold "
+              + moduleFile.relative()
+              + " with different content; the second is "
+              + existing);
+    }
   }
 
   /**
    * The previous generation's copy of {@code relative} when it holds {@code existing}'s content,
-   * otherwise {@code existing}. A file Bazel did not write again is the previous copy itself, which
-   * costs no comparison.
+   * otherwise {@code existing}. With both generations' digests of the file, equal digests tell;
+   * without them, a file Bazel did not write again is the previous copy itself, which costs no
+   * comparison, and any other is compared byte by byte.
+   *
+   * @param digest the file's digest in this generation, or {@code null} for none
+   * @param previousDigest the file's digest the previous generation recorded, or {@code null}
    */
-  private static Path unchanged(Path existing, Path previous, Path relative) throws IOException {
+  private static Path unchanged(
+      Path existing, Path previous, Path relative, String digest, String previousDigest)
+      throws IOException {
     if (previous == null) {
       return existing;
     }
@@ -381,18 +780,30 @@ public final class DevSession {
     if (!Files.isRegularFile(kept, LinkOption.NOFOLLOW_LINKS)) {
       return existing;
     }
+    if (digest != null && previousDigest != null) {
+      return digest.equals(previousDigest) ? kept : existing;
+    }
     return Files.isSameFile(existing, kept) || Files.mismatch(existing, kept) == -1L
         ? kept
         : existing;
   }
 
-  /** Hard-links {@code existing}, copying it with its attributes across file systems. */
+  /**
+   * Hard-links {@code existing}, copying it across file systems with its attributes, its
+   * modification time among them.
+   *
+   * <p>A session whose modules are known to be on another file system copies their files without
+   * first trying a link that cannot succeed; a file of its own previous generation is still linked.
+   */
   private void linkOrCopy(Path existing, Path link) throws IOException {
+    if (copiesExpected && !existing.startsWith(root)) {
+      Files.copy(existing, link, StandardCopyOption.COPY_ATTRIBUTES);
+      return;
+    }
     try {
       Files.createLink(link, existing);
     } catch (FileSystemException | UnsupportedOperationException e) {
-      if (!copyWarned) {
-        copyWarned = true;
+      if (!copiesExpected && copyWarned.compareAndSet(false, true)) {
         LOGGER.warnf(
             "[hot-reload] Copying class files into %s, which cannot hard-link %s (%s). Put the"
                 + " dev output directory on the file system of Bazel's output base to link them.",
@@ -410,14 +821,18 @@ public final class DevSession {
     if (current.isEmpty()) {
       return;
     }
+    List<Path> prunedGenerations;
     try (Stream<Path> entries = Files.list(root)) {
-      for (Path entry : entries.toList()) {
-        OptionalInt number = generationNumber(entry.getFileName());
-        if (number.isPresent() && number.getAsInt() < current.getAsInt() - 1) {
-          deleteTree(entry);
-        }
-      }
+      prunedGenerations =
+          entries
+              .filter(
+                  entry -> {
+                    OptionalInt number = generationNumber(entry.getFileName());
+                    return number.isPresent() && number.getAsInt() < current.getAsInt() - 1;
+                  })
+              .toList();
     }
+    VirtualThreadFileOperations.deleteTrees(prunedGenerations);
   }
 
   private static OptionalInt generationNumber(Path name) {
@@ -429,18 +844,6 @@ public final class DevSession {
       return OptionalInt.of(Integer.parseInt(value.substring(GENERATION_PREFIX.length())));
     } catch (NumberFormatException e) {
       return OptionalInt.empty();
-    }
-  }
-
-  /** Deletes {@code path} and everything below it, without following symbolic links. */
-  static void deleteTree(Path path) throws IOException {
-    if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
-      return;
-    }
-    try (Stream<Path> paths = Files.walk(path)) {
-      for (Path entry : paths.sorted(Comparator.reverseOrder()).toList()) {
-        Files.delete(entry);
-      }
     }
   }
 }

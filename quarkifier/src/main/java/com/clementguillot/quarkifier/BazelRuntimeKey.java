@@ -9,8 +9,10 @@ import java.nio.charset.StandardCharsets;
 import java.security.DigestOutputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.HexFormat;
 
@@ -18,8 +20,8 @@ import java.util.HexFormat;
 public final class BazelRuntimeKey {
   private BazelRuntimeKey() {}
 
-  public static String calculateRuntimeKey(
-      List<Input> inputs, Map<String, String> requiredPaths, String assembledModel) throws IOException {
+  public static String calculateRuntimeKey(List<Input> inputs, Map<String, String> requiredPaths)
+      throws IOException {
     if (inputs.isEmpty()) {
       throw new IOException("Runtime reuse requires Bazel worker input digests; enable worker execution");
     }
@@ -61,9 +63,7 @@ public final class BazelRuntimeKey {
       throw new IllegalStateException("JDK must support SHA-256", failure);
     }
     try (var output = new DataOutputStream(new DigestOutputStream(OutputStream.nullOutputStream(), digest))) {
-      writeBytes(output, "bazel-worker-runtime-v1".getBytes(StandardCharsets.UTF_8));
-      // This model is produced by the current action, so it has no Bazel output digest yet.
-      writeBytes(output, assembledModel.getBytes(StandardCharsets.UTF_8));
+      writeBytes(output, "bazel-test-mode-runtime-v2".getBytes(StandardCharsets.UTF_8));
       output.writeInt(digests.size());
       for (var entry : digests.entrySet()) {
         writeBytes(output, entry.getKey().getBytes(StandardCharsets.UTF_8));
@@ -71,6 +71,104 @@ public final class BazelRuntimeKey {
       }
     }
     return HexFormat.of().formatHex(digest.digest());
+  }
+
+  /**
+   * The content digest of every file under {@code modulePaths}, as the worker request's input
+   * digests give it, sorted: {@code <module path>/<path in the module>\t<hash>/<size>} lines, which
+   * the test-mode runtime's session compares across generations instead of the files' contents.
+   *
+   * @param inputs the worker request's input digests
+   * @param modulePaths the dev modules' directories, as exec paths
+   * @throws IOException if an input under a module has no BuildBuddy FileNode digest
+   */
+  public static List<String> moduleFileDigests(List<Input> inputs, List<String> modulePaths)
+      throws IOException {
+    var modules = new HashSet<>(modulePaths);
+    var digests = new TreeMap<String, String>();
+    for (Input input : inputs) {
+      if (isUnderModule(input.getPath(), modules)) {
+        digests.put(input.getPath(), fileDigest(input));
+      }
+    }
+    return digests.entrySet().stream()
+        .map(entry -> entry.getKey() + "\t" + entry.getValue())
+        .toList();
+  }
+
+  /**
+   * The runfiles path and content digest of every file the runtime reads from its runfiles, as the
+   * worker request's input digests give them, sorted: {@code <runfiles path>\t<hash>/<size>}
+   * lines. Each action synchronizes the runtime's staged runfiles to exactly these files, copying
+   * those whose digest changed. A directory input contributes each file Bazel lists below it.
+   *
+   * @param inputs the worker request's input digests
+   * @param requiredPaths each staged input's runfiles short path to {@code F:} or {@code D:} and
+   *     its exec path
+   * @param workspaceName the main repository's runfiles directory name
+   * @throws IOException if a covered input has no BuildBuddy FileNode digest
+   */
+  public static List<String> stagedFileDigests(
+      List<Input> inputs, Map<String, String> requiredPaths, String workspaceName)
+      throws IOException {
+    var inputsByPath = new TreeMap<String, Input>();
+    for (Input input : inputs) {
+      inputsByPath.put(input.getPath(), input);
+    }
+    var digests = new TreeMap<String, String>();
+    for (Map.Entry<String, String> required : requiredPaths.entrySet()) {
+      String runfilesPath = runfilesPath(required.getKey(), workspaceName);
+      String execPath = required.getValue().substring(2);
+      if (required.getValue().startsWith("D:")) {
+        // '0' follows '/': the sub-map holds exactly the paths below the directory.
+        for (Map.Entry<String, Input> file :
+            inputsByPath.subMap(execPath + "/", execPath + "0").entrySet()) {
+          digests.put(
+              runfilesPath + file.getKey().substring(execPath.length()),
+              fileDigest(file.getValue()));
+        }
+      } else {
+        Input input = inputsByPath.get(execPath);
+        if (input == null) {
+          throw new IOException("Bazel supplied no input digest for " + execPath);
+        }
+        digests.put(runfilesPath, fileDigest(input));
+      }
+    }
+    return digests.entrySet().stream()
+        .map(entry -> entry.getKey() + "\t" + entry.getValue())
+        .toList();
+  }
+
+  /**
+   * The path, below a runfiles directory, of the file at runfiles short path {@code shortPath}:
+   * another repository's file is in that repository's directory, the main repository's in {@code
+   * workspaceName}.
+   */
+  public static String runfilesPath(String shortPath, String workspaceName) {
+    return shortPath.startsWith("../") ? shortPath.substring(3) : workspaceName + "/" + shortPath;
+  }
+
+  /** The {@code <hash>/<size>} content digest of {@code input}'s BuildBuddy FileNode metadata. */
+  private static String fileDigest(Input input) throws IOException {
+    FileNode metadata = FileNode.parseFrom(input.getDigest());
+    if (!metadata.hasDigest() || metadata.getDigest().getHash().isEmpty()) {
+      throw new IOException(
+          "Runtime reuse requires BuildBuddy FileNode input metadata for " + input.getPath());
+    }
+    return metadata.getDigest().getHash() + "/" + metadata.getDigest().getSizeBytes();
+  }
+
+  /** Whether {@code path} is a file below one of {@code modules}' directories. */
+  private static boolean isUnderModule(String path, Set<String> modules) {
+    for (int separator = path.lastIndexOf('/');
+        separator > 0;
+        separator = path.lastIndexOf('/', separator - 1)) {
+      if (modules.contains(path.substring(0, separator))) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static void writeBytes(DataOutputStream output, byte[] bytes) throws IOException {

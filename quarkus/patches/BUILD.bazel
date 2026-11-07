@@ -4,7 +4,6 @@ exports_files([
     "DirectoryIndexTest.java",
     "directory_indexes.patch",
     "soci_linux_5_15.patch",
-    "test_session.patch",
 ])
 
 java_library(

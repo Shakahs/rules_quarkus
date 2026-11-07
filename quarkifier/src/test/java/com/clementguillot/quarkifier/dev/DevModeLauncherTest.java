@@ -391,7 +391,8 @@ class DevModeLauncherTest {
    * even though dep.getKey() has type="jar" (GACT strict equals).
    */
   @Test
-  void collectParentFirstRuntimeJars_returnsParentFirstJar_despiteGactTypeMismatch() {
+  void collectParentFirstRuntimeJars_returnsParentFirstJar_despiteGactTypeMismatch()
+      throws Exception {
     // Jar path that MavenCoordinateParser can parse: uses a dot-segment as stop marker
     // so the parser identifies the groupId correctly
     Path parentFirstJar =

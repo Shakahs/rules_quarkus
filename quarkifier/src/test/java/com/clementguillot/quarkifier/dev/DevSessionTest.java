@@ -2,11 +2,14 @@ package com.clementguillot.quarkifier.dev;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.clementguillot.quarkifier.devhook.GenerationSwitch;
+import com.clementguillot.quarkifier.file.VirtualThreadFileOperations;
 import com.clementguillot.quarkifier.model.transport.BazelApplicationModel;
+import com.clementguillot.quarkifier.model.transport.DevModuleDeclaration;
 import io.quarkus.dev.spi.HotReplacementSetup;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -34,7 +37,7 @@ class DevSessionTest {
 
   /** Rebuilds a Bazel directory as Bazel does: deletes its outputs, then writes new files. */
   private static void rebuild(Path directory, String content) throws Exception {
-    DevSession.deleteTree(directory);
+    VirtualThreadFileOperations.deleteTree(directory);
     Files.createDirectories(directory.resolve("my"));
     Files.writeString(directory.resolve("my/App.class"), content);
   }
@@ -60,6 +63,41 @@ class DevSessionTest {
     assertEquals(Path.of("gen-0"), Files.readSymbolicLink(root.resolve(GenerationSwitch.READY)));
     Path linked = root.resolve("gen-0/000-app/my/App.class");
     assertTrue(Files.isSameFile(bazel.resolve("my/App.class"), linked), "a hard link, not a copy");
+  }
+
+  @Test
+  void publish_linksAFileBazelGivesTheSameDigestFromThePreviousGenerationWithoutReadingIt()
+      throws Exception {
+    Path bazel = bazelDirectory("app", "v0");
+    Files.writeString(bazel.resolve("my/Other.class"), "o0");
+    var modules = List.of(new DevSession.Module("bazel-out/app", "000-app", bazel));
+    Path root = tempDir.resolve("session");
+    DevSession.start(
+        root,
+        modules,
+        false,
+        Map.of("bazel-out/app/my/App.class", "a/2", "bazel-out/app/my/Other.class", "o/2"));
+
+    // The next action's App.class has the digest the session recorded: its bytes, which differ
+    // here, are not compared, so the previous generation's file is linked. Other.class's digest
+    // changed: it is linked anew.
+    rebuild(bazel, "v1");
+    Files.writeString(bazel.resolve("my/Other.class"), "o1");
+    DevSession.resume(
+            root,
+            modules,
+            false,
+            Map.of("bazel-out/app/my/App.class", "a/2", "bazel-out/app/my/Other.class", "p/2"))
+        .publish();
+
+    assertTrue(
+        Files.isSameFile(
+            root.resolve("gen-0/000-app/my/App.class"), root.resolve("gen-1/000-app/my/App.class")));
+    assertEquals("v0", read(root.resolve("gen-1/000-app/my/App.class")));
+    assertEquals("o1", read(root.resolve("gen-1/000-app/my/Other.class")));
+    assertEquals(
+        List.of("000-app/my/App.class\ta/2", "000-app/my/Other.class\tp/2"),
+        Files.readAllLines(root.resolve("gen-1/.file-digests")));
   }
 
   @Test
@@ -355,6 +393,106 @@ class DevSessionTest {
             new DevSession.Module(secondTests.toString(), "test-classes", secondTests.toRealPath()),
             new DevSession.Module(fixture.toString(), "002-fixture", fixture.toRealPath())),
         testModules);
+  }
+
+  @Test
+  void structureIdentity_isTheSameForEveryTestTargetSetOfOneApplication() throws Exception {
+    Path app = bazelDirectory("app", "a");
+    Path firstTests = bazelDirectory("first-tests", "d");
+    Path secondTests = bazelDirectory("second-tests", "e");
+    var nodes = List.of(applicationNode(app));
+    var severalTestTargets =
+        testModel(nodes, List.of(firstTests.toString(), secondTests.toString()));
+    var oneTestTarget = testModel(nodes, List.of(secondTests.toString()));
+
+    assertEquals(
+        TestRuntimeSession.structureIdentity(
+            oneTestTarget, sessionModuleDeclarations(oneTestTarget), "jdk/lib/modules\tjdk/3"),
+        TestRuntimeSession.structureIdentity(
+            severalTestTargets,
+            sessionModuleDeclarations(severalTestTargets),
+            "jdk/lib/modules\tjdk/3"));
+  }
+
+  @Test
+  void structureIdentity_differsForADifferentStagedFile() throws Exception {
+    Path app = bazelDirectory("app", "a");
+    Path tests = bazelDirectory("tests", "d");
+    var model = testModel(List.of(applicationNode(app)), List.of(tests.toString()));
+
+    assertNotEquals(
+        TestRuntimeSession.structureIdentity(
+            model, sessionModuleDeclarations(model), "_main/web/library.jar\tfirst-library/9"),
+        TestRuntimeSession.structureIdentity(
+            model, sessionModuleDeclarations(model), "_main/web/library.jar\tsecond-library/9"));
+  }
+
+  @Test
+  void selectTestClassOutputs_keepsTheTestTargetsHoldingTheSelectedClasses() throws Exception {
+    Path app = bazelDirectory("app", "a");
+    Path firstTests = bazelDirectory("first-tests", "d");
+    Files.writeString(firstTests.resolve("my/FirstTest.class"), "first");
+    Path secondTests = bazelDirectory("second-tests", "e");
+    Files.writeString(secondTests.resolve("my/SecondTest.class"), "second");
+    var suite =
+        testModel(
+            List.of(applicationNode(app)), List.of(firstTests.toString(), secondTests.toString()));
+
+    var selected = DevSession.selectTestClassOutputs(suite, List.of("my.SecondTest"), Map.of());
+
+    assertEquals(
+        List.of(new DevSession.Module(secondTests.toString(), "test-classes", secondTests.toRealPath())),
+        DevSession.testModules(selected, DevSession.modules(selected, Map.of()), Map.of()));
+    assertEquals(
+        TestRuntimeSession.structureIdentity(suite, sessionModuleDeclarations(suite), ""),
+        TestRuntimeSession.structureIdentity(selected, sessionModuleDeclarations(selected), ""));
+  }
+
+  @Test
+  void withTestClassOutputs_narrowsTheTestSourcesToTheSessionPlansTestClasses() throws Exception {
+    Path app = bazelDirectory("app", "a");
+    var suite =
+        testModel(
+            List.of(applicationNode(app)), List.of("bazel-out/first-tests", "bazel-out/second-tests"));
+
+    var narrowed = DevSession.withTestClassOutputs(suite, List.of("bazel-out/second-tests"));
+
+    assertEquals(
+        List.of(new DevModuleDeclaration("bazel-out/second-tests", DevSession.TEST_CLASSES)),
+        DevSession.sessionModuleDeclarations(narrowed, narrowed).stream()
+            .filter(module -> DevSession.TEST_CLASSES.equals(module.name()))
+            .toList());
+  }
+
+  @Test
+  void selectTestClassOutputs_failsForAClassNoTestTargetHolds() throws Exception {
+    Path app = bazelDirectory("app", "a");
+    Path tests = bazelDirectory("tests", "d");
+    var suite = testModel(List.of(applicationNode(app)), List.of(tests.toString()));
+
+    assertThrows(
+        java.io.IOException.class,
+        () -> DevSession.selectTestClassOutputs(suite, List.of("my.MissingTest"), Map.of()));
+  }
+
+  /** The application node of a TEST model, whose classes are in {@code app}. */
+  private static BazelApplicationModel.Node applicationNode(Path app) {
+    var workspaceApplication = node("app", "jar", false, "app", List.of(app.toString()));
+    return new BazelApplicationModel.Node(
+        workspaceApplication.id(),
+        BazelApplicationModel.NodeKind.APPLICATION,
+        workspaceApplication.coordinates(),
+        workspaceApplication.paths(),
+        workspaceApplication.dependencies(),
+        workspaceApplication.classpath(),
+        workspaceApplication.workspaceModuleId(),
+        workspaceApplication.bazelLabel());
+  }
+
+  /** The modules a test runtime's session holds for {@code testModel}: its own, then its tests'. */
+  private static List<DevModuleDeclaration> sessionModuleDeclarations(
+      BazelApplicationModel testModel) {
+    return DevSession.sessionModuleDeclarations(testModel, testModel);
   }
 
   @Test

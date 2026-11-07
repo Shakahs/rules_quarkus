@@ -412,21 +412,8 @@ def _write_conditional_build(rctx, all_jars):
     """Materializes conditional candidates without placing them on the public runtime graph."""
     return _write_jar_build(rctx, "conditional", all_jars)
 
-def _write_test_session_build(rctx):
-    """Builds the opt-in session lifecycle patch against the consumer's Quarkus version."""
-    # Both supported versions have identical source for these two classes. Pin
-    # each download, rather than inspecting or modifying the Maven cache.
-    sources = {
-        "io/quarkus/test/junit/AbstractQuarkusTestWithContextExtension.java": "94892f3655187ea904a5362ff0941fa35d8bea14e8e97e02d8d76cc41381e8a2",
-        "io/quarkus/test/junit/launcher/CustomLauncherInterceptor.java": "e56e2f04d406f638a886115740d0eddaa94a649740acb8a88dd065d91d5edc16",
-    }
-    for path, checksum in sources.items():
-        rctx.download(
-            url = "https://raw.githubusercontent.com/quarkusio/quarkus/{}/test-framework/junit/src/main/java/{}".format(rctx.attr.quarkus_version, path),
-            output = "testing/" + path,
-            sha256 = checksum,
-        )
-    rctx.patch(rctx.attr._test_session_patch, strip = 1)
+def _write_test_mode_runtime_build(rctx):
+    """Builds the guest test worker: the resident Quarkus test-mode runtime and its client."""
     rctx.file("testing/BUILD.bazel", content = """\
 load("@rules_java//java:java_import.bzl", "java_import")
 load("@rules_java//java:java_library.bzl", "java_library")
@@ -437,45 +424,35 @@ java_import(
     testonly = True,
     jars = ["@com_clementguillot_rules_quarkus//quarkus/testing/runtime:worker_support"],
 )
+# The runtime's JVM runs the worker beside the core deployment closure, which provides these
+# Quarkus APIs; the worker jar must not carry a second copy of them.
+java_library(
+    name = "quarkus_test_mode_api",
+    neverlink = True,
+    exports = ["//deployment:core"],
+)
 java_library(
     name = "guest_test_worker_classes",
     testonly = True,
     srcs = [
         "@com_clementguillot_rules_quarkus//quarkus/testing/runtime:GuestTestWorker.java",
-        "@com_clementguillot_rules_quarkus//quarkus/testing/runtime:SessionConsoleCommand.java",
+        "@com_clementguillot_rules_quarkus//quarkus/testing/runtime:JUnitXmlTestReport.java",
+        "@com_clementguillot_rules_quarkus//quarkus/testing/runtime:QuarkusTestModeRuntime.java",
+        "@com_clementguillot_rules_quarkus//quarkus/testing/runtime:TestModeRuntimeWorker.java",
+        "@com_clementguillot_rules_quarkus//quarkifier:src/main/java/com/clementguillot/quarkifier/file/VirtualThreadFileOperations.java",
     ],
+    # VirtualThreadFileOperations uses StructuredTaskScope, a preview API in Java 25; the runtime's
+    # JVM and the launcher's worker JVMs enable preview features.
+    javacopts = ["--enable-preview"],
     deps = [
+        ":quarkus_test_mode_api",
         ":worker_support",
-        "@maven//:org_junit_platform_junit_platform_console_standalone",
     ],
 )
 java_single_jar(
     name = "guest_test_worker",
     testonly = True,
     deps = [":guest_test_worker_classes"],
-)
-java_library(
-    name = "session_lifecycle_classes",
-    testonly = True,
-    srcs = glob(["io/**/*.java"]),
-    deps = [
-        "@maven//:io_quarkus_quarkus_junit",
-        "@maven//:io_quarkus_quarkus_junit_config",
-        "@maven//:io_quarkus_quarkus_value_registry",
-        "@maven//:io_smallrye_config_smallrye_config_core",
-        "@maven//:org_jboss_logging_jboss_logging",
-        "@maven//:org_junit_jupiter_junit_jupiter_api",
-        "@maven//:org_junit_platform_junit_platform_launcher",
-    ],
-)
-filegroup(
-    name = "original_junit_jar",
-    srcs = ["@maven//:io_quarkus_quarkus_junit"],
-)
-java_single_jar(
-    name = "session_lifecycle",
-    testonly = True,
-    deps = [":libsession_lifecycle_classes.jar", ":original_junit_jar"],
 )
 """)
 
@@ -841,11 +818,8 @@ def quarkus_test(name, srcs = None, deps = None, test_packages = None, test_clas
         kwargs,
     )
 
-    prepared.kwargs["session_lifecycle"] = "@rules_quarkus//testing:session_lifecycle"
     prepared.kwargs["guest_test_worker"] = "@rules_quarkus//testing:guest_test_worker"
-    if prepared.kwargs.get("session_lifecycle"):
-        prepared.kwargs["session_lifecycle_original"] = "@maven//:io_quarkus_quarkus_junit"
-
+    prepared.kwargs["core_deployment_deps"] = _CORE_DEPLOYMENT_DEPS
     prepared.kwargs.setdefault("reuse_runtime", True)
     execution_properties = dict(prepared.kwargs.get("exec_properties", {{}}))
     execution_properties.setdefault("test.workload-isolation-type", "firecracker")
@@ -855,6 +829,16 @@ def quarkus_test(name, srcs = None, deps = None, test_packages = None, test_clas
     execution_properties.setdefault("test.EstimatedFreeDiskBytes", "20GB")
     execution_properties["test.enable-vfs"] = "false"
     if prepared.kwargs["reuse_runtime"]:
+        # Consecutive test actions land on different executors and reach the resident runtime by
+        # resuming the newest VM snapshot. BuildBuddy's defaults save a feature-branch snapshot
+        # only when none exists, and keep resuming that first one; these are its documented
+        # settings for resuming the most recent run.
+        execution_properties.setdefault("test.remote-snapshot-save-policy", "always")
+        execution_properties.setdefault("test.snapshot-read-policy", "newest")
+        # The next test is queued as soon as one finishes, while its executor still saves the
+        # snapshot: give that executor the scheduler's head start (capped by BuildBuddy's
+        # remote_execution.max_scheduling_delay, 5 s) so the next test resumes its local snapshot.
+        execution_properties.setdefault("test.runner-recycling-max-wait", "5s")
         execution_properties["model_assembly.preserve-workspace"] = "true"
         execution_properties["model_assembly.clean-workspace-inputs"] = "*"
         execution_properties["model_assembly.enable-vfs"] = "false"
@@ -1424,7 +1408,7 @@ def _rules_quarkus_repo_impl(rctx):
     if rctx.os.environ.get("REPIN") != "1":
         _materialize_locked_maven_graph(rctx)
     _write_platform_catalog(rctx)
-    _write_test_session_build(rctx)
+    _write_test_mode_runtime_build(rctx)
 
     rctx.file("BUILD.bazel", content = """\
 package(default_visibility = ["//visibility:public"])
@@ -1476,7 +1460,6 @@ _rules_quarkus_repo = repository_rule(
         ),
         "quarkus_version": attr.string(mandatory = True, doc = "Quarkus version."),
         "_directory_indexes_patch": attr.label(default = Label("//quarkus/patches:directory_indexes.patch")),
-        "_test_session_patch": attr.label(default = Label("//quarkus/patches:test_session.patch")),
     },
     environ = ["REPIN"],
 )

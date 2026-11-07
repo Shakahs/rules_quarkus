@@ -25,8 +25,8 @@ _FIRECRACKER_PROPERTIES = {
     "recycle-runner": "true",
     "allow-remote-snapshots": "true",
     "runner-recycling-key": "quarkus-worker-transport-probe-v1",
-    "EstimatedCPU": "1",
-    "EstimatedMemory": "2GB",
+    "EstimatedCPU": "4",
+    "EstimatedMemory": "16GB",
 }
 
 worker_transport_output(

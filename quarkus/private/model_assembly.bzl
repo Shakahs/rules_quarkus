@@ -187,13 +187,22 @@ def assemble_model_from_parts(ctx, name, parts, conditional_classpath, mode, app
     args.add("--output", output)
     if runtime_key:
         args.add("--runtime-key-output", runtime_key.output)
-        args.add("--runtime-required-inputs", runtime_key.required)
+        args.add("--runtime-key-inputs", runtime_key.key_inputs)
+        args.add("--runtime-core-deployment-classpath", runtime_key.core_deployment_classpath)
+        args.add("--runtime-staged-inputs", runtime_key.staged_inputs)
         args.add("--runtime-model-inputs", runtime_key.model_inputs)
+        args.add("--runtime-staged-file-digests-output", runtime_key.staged_file_digests)
+        args.add("--dev-module-digests-output", runtime_key.dev_module_digests)
+        args.add("--test-session-plan-output", runtime_key.test_session_plan)
+        args.add("--runtime-class-path-output", runtime_key.runtime_class_path)
+        args.add_joined("--test-classes", runtime_key.test_classes, join_with = ",")
+        args.add("--workspace-name", ctx.workspace_name)
     args.use_param_file("@%s", use_always = True)
     args.set_param_file_format("multiline")
 
     java_runtime = ctx.attr._java_runtime[java_common.JavaRuntimeInfo]
     startup_args = ctx.actions.args()
+    startup_args.add("--enable-preview")
     startup_args.add("-jar")
     startup_args.add(ctx.file.quarkifier_tool)
     ctx.actions.run(
@@ -222,7 +231,7 @@ def assemble_model_from_parts(ctx, name, parts, conditional_classpath, mode, app
             ],
             transitive = [all_fragments, runtime_classpath, depset(ctx.files.platform_properties), java_runtime.files] + ([runtime_key.inputs] if runtime_key else []),
         ),
-        outputs = [output] + ([runtime_key.output] if runtime_key else []),
+        outputs = [output] + ([runtime_key.output, runtime_key.staged_file_digests, runtime_key.dev_module_digests, runtime_key.test_session_plan, runtime_key.runtime_class_path] if runtime_key else []),
         mnemonic = "QuarkusModelAssembly",
         progress_message = "Assembling explicit Quarkus application model for %{label}",
     )

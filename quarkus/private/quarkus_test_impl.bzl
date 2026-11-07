@@ -15,11 +15,12 @@ load("@bazel_skylib//lib:shell.bzl", "shell")
 load("@rules_java//java/common:java_common.bzl", "java_common")
 load("@rules_java//java/common:java_info.bzl", "JavaInfo")
 load("//quarkus:providers.bzl", "QuarkusAppInfo", "QuarkusNativeInfo")
-load("//quarkus/private:application_model_aspect.bzl", "QuarkusBazelTargetGraphInfo", "has_maven_artifact", "quarkus_application_model_aspect")
-load("//quarkus/private:build_properties.bzl", "validate_build_property_keys")
+load("//quarkus/private:application_model_aspect.bzl", "QuarkusBazelTargetGraphInfo", "has_maven_artifact", "model_root_ids", "quarkus_application_model_aspect")
+load("//quarkus/private:build_properties.bzl", "validate_build_property_keys", "write_build_properties")
 load("//quarkus/private:classpath_utils.bzl", "collect_deployment_classpath", "collect_extension_runtime_jars", "collect_local_app_jars", "collect_runtime_classpath", "quarkus_extension_deployment_classpath_aspect", "write_runfiles_paths_file")
 load("//quarkus/private:coverage_transition.bzl", "disable_coverage_transition", "single_transitioned_target")
 load("//quarkus/private:model_assembly.bzl", "application_model_parts", "assemble_model_from_parts")
+load("//quarkus/private:versions.bzl", "DEFAULT_NATIVE_BUILDER_IMAGE")
 
 QuarkusContinuousTestInfo = provider(
     doc = """What a quarkus_test brings to its application's continuous testing in dev mode.
@@ -68,18 +69,44 @@ def _quarkus_jacoco_present(integration, jacoco_dep_present):
     """
     return not integration and jacoco_dep_present
 
+def _build_property_system_properties(build_properties):
+    """Returns the `-Dkey=value` JVM flags of the declared build properties, sorted by key.
+
+    The JVM splits `-Dkey=value` on the first `=` and offers no key escaping,
+    so keys containing `=` must be rejected.
+    """
+    validate_build_property_keys(build_properties)
+    return ["-D{}={}".format(key, build_properties[key]) for key in sorted(build_properties)]
+
 def _build_property_jvm_flags(build_properties):
     """Returns shell-safe JVM flags for the test-time Quarkus bootstrap.
 
-    The JVM splits `-Dkey=value` on the first `=` and offers no key escaping,
-    so keys containing `=` must be rejected. Other characters remain safe
-    because `shell.quote` preserves the complete flag as one argv element.
+    `shell.quote` preserves each complete flag as one argv element.
     """
-    validate_build_property_keys(build_properties)
-    return [
-        shell.quote("-D{}={}".format(key, build_properties[key]))
-        for key in sorted(build_properties)
-    ]
+    return [shell.quote(flag) for flag in _build_property_system_properties(build_properties)]
+
+# The resident test-mode runtime JVM's own flags, which the declared build properties and the
+# test's flags follow, as the direct launcher orders them. QuarkusAugmentor reports each
+# augmentation's duration at debug level outside production mode: its category is raised so the
+# log times every one.
+_TEST_RUNTIME_JVM_FLAGS = [
+    "-XX:+UseCompactObjectHeaders",
+    "--enable-preview",
+    "-Djava.util.logging.manager=org.jboss.logmanager.LogManager",
+    "-Dquarkus.log.category.\"io.quarkus.deployment.QuarkusAugmentor\".level=DEBUG",
+    "--add-opens=java.base/java.lang=ALL-UNNAMED",
+    "--add-opens=java.base/java.lang.invoke=ALL-UNNAMED",
+    "--add-opens=java.base/java.util=ALL-UNNAMED",
+    "-Dplatform.quarkus.native.builder-image=" + DEFAULT_NATIVE_BUILDER_IMAGE,
+    "-Dquarkus.package.jar.type=fast-jar",
+]
+
+def _runfiles_input_lines(files):
+    """Returns each file's `<short path>\\t<F: or D:><exec path>` line, in depset order."""
+    return "\n".join([
+        file.short_path + "\t" + ("D:" if file.is_directory else "F:") + file.path
+        for file in files
+    ]) + "\n"
 
 def _integration_version_error(rule_name, test_version, app_label, app_version):
     if test_version == app_version:
@@ -247,7 +274,11 @@ def _test_impl(ctx, integration):
     conditional_classpath = collect_runtime_classpath([single_transitioned_target(ctx.attr.conditional_deps)])
     deploy_classpath = collect_deployment_classpath(single_transitioned_target(ctx.attr.deployment_deps), ctx.attr.deps)
     model_parts = application_model_parts(ctx.attr.deps, runtime_classpath, deploy_classpath, [dep.label for dep in ctx.attr.model_private_deps])
-    application_name = ctx.attr.deps[0].label.name if ctx.attr.reuse_runtime else ctx.label.name
+    test_application = getattr(ctx.attr, "test_application", None)
+    if ctx.attr.reuse_runtime:
+        application_name = (test_application or ctx.attr.deps[0]).label.name
+    else:
+        application_name = ctx.label.name
     model = ctx.actions.declare_file(ctx.label.name + ".quarkus-bazel-model-v1.json")
 
     # Runtime classpath (for both JUnit -cp and quarkifier --application-classpath)
@@ -258,14 +289,6 @@ def _test_impl(ctx, integration):
     # Extension runtime jars are excluded from direct_jars because they are not
     # local application outputs.
     canonical = _canonical_dep_classes(ctx)
-    lifecycle_replacements = {}
-    if ctx.file.session_lifecycle:
-        original_jars = ctx.attr.session_lifecycle_original[JavaInfo].runtime_output_jars
-        if len(original_jars) != 1:
-            fail("The Quarkus JUnit lifecycle replacement requires exactly one original JAR")
-        lifecycle_replacements[original_jars[0].path] = ctx.file.session_lifecycle
-        canonical.replace[original_jars[0].path] = [ctx.file.session_lifecycle]
-        canonical.files.append(ctx.file.session_lifecycle)
     cp_file = write_runfiles_paths_file(ctx, "_cp.txt", _canonical(runtime_classpath.to_list(), canonical), ":")
     declared_build_properties = ctx.attr.build_properties if not integration else {}
     ext_rt_jars = collect_extension_runtime_jars(ctx.attr.deps)
@@ -274,13 +297,15 @@ def _test_impl(ctx, integration):
         direct = ctx.files.deployment_artifacts + canonical.files,
         transitive = [model_parts.model_artifacts, runtime_classpath, conditional_classpath, deploy_classpath],
     )
-    artifact_paths_file = _write_artifact_paths_file(ctx, model_artifacts, lifecycle_replacements)
+    artifact_paths_file = _write_artifact_paths_file(ctx, model_artifacts)
 
     tool_jar = ctx.file.quarkifier_tool
     java_runtime = ctx.attr._java_runtime[java_common.JavaRuntimeInfo]
     coverage_enabled = ctx.configuration.coverage_enabled and not integration
     if ctx.attr.reuse_runtime and (integration or coverage_enabled):
         fail("reuse_runtime currently requires a Quarkus unit/in-process test without coverage")
+    if ctx.attr.reuse_runtime and (ctx.attr.test_packages or not ctx.attr.test_classes):
+        fail("quarkus_test rule '{}': reuse_runtime runs the classes test_classes names through Quarkus's test selection, which takes classes, not packages".format(ctx.label.name))
     coverage_jars_file = None
     coverage_files = []
     coverage_runfiles = None
@@ -322,7 +347,6 @@ def _test_impl(ctx, integration):
             "%{test_kind}": "integration" if integration else "quarkus",
             "%{tool_jar}": tool_jar.short_path,
             "%{workspace}": ctx.workspace_name,
-            "%{guest_test_worker}": ctx.file.guest_test_worker.short_path if ctx.file.guest_test_worker else "",
             "%{reports_helper}": ctx.file._reports_helper.short_path,
         },
         is_executable = True,
@@ -347,64 +371,117 @@ def _test_impl(ctx, integration):
 
     runtime_key = None
     if ctx.attr.reuse_runtime:
-        if not ctx.file.guest_test_worker or not ctx.file.session_lifecycle:
-            fail("reuse_runtime requires the worker and session lifecycle supplied by quarkus_test")
+        if not ctx.file.guest_test_worker or not ctx.attr.core_deployment_deps:
+            fail("reuse_runtime requires the worker and core deployment closure supplied by quarkus_test")
+
+        # The resident test-mode runtime's JVM runs the dev jar's classpath: the core deployment
+        # closure, then the model's parent-first runtime artifacts (TestRuntimeSession).
+        core_deployment_classpath = collect_runtime_classpath([ctx.attr.core_deployment_deps])
+        build_properties_file = write_build_properties(ctx, declared_build_properties)
+
+        # What the runtime reads from its runfiles besides the model's artifacts and the jars of its
+        # system class path, which model assembly adds: its JDK, its worker and the tests' data.
+        # The Quarkifier and the reports helper run from the action's own runfiles, so they are not
+        # staged.
         worker_inputs = depset(
-            [tool_jar, ctx.file.guest_test_worker, ctx.file._launcher_template, ctx.file._worker_launcher_template, ctx.file._reports_helper] + _canonical(runtime_classpath.to_list(), canonical),
+            [ctx.file.guest_test_worker],
             transitive = [java_runtime.files, data_runfiles.files],
         )
         model_candidates = ctx.actions.declare_file(ctx.label.name + ".runtime-model-artifacts.txt")
         ctx.actions.write(model_candidates, "\n".join([
-            file.path + "\t" + lifecycle_replacements.get(file.path, file).short_path + "=" + ("D:" if lifecycle_replacements.get(file.path, file).is_directory else "F:") + lifecycle_replacements.get(file.path, file).path
+            file.path + "\t" + file.short_path + "=" + ("D:" if file.is_directory else "F:") + file.path
             for file in model_artifacts.to_list()
         ]) + "\n")
+        runtime_jvm_flags = _TEST_RUNTIME_JVM_FLAGS + _build_property_system_properties(declared_build_properties) + ctx.attr.jvm_flags
+
+        # The runtime key covers what the runtime's JVM keeps: its JDK, its flags and its system
+        # classpath. Model assembly adds the classpath's model artifacts to these entries.
         configuration = ctx.actions.declare_file(ctx.label.name + ".runtime-configuration.json")
         ctx.actions.write(configuration, json.encode({
-            "buildProperties": declared_build_properties,
-            "classpath": [file.short_path for file in _canonical(runtime_classpath.to_list(), canonical)],
-            "environment": environment,
             "javaExecutable": java_runtime.java_executable_runfiles_path,
-            "jvmFlags": ctx.attr.jvm_flags,
+            "jvmFlags": runtime_jvm_flags,
         }))
-        required = ctx.actions.declare_file(ctx.label.name + ".runtime-required-inputs.txt")
-        ctx.actions.write(required, "@configuration\tF:" + configuration.path + "\n" + "\n".join([
-            file.short_path + "\t" + ("D:" if file.is_directory else "F:") + file.path
-            for file in worker_inputs.to_list()
-        ]) + "\n")
+        key_inputs = ctx.actions.declare_file(ctx.label.name + ".runtime-key-inputs.txt")
+
+        # The "@configuration" entry is covered by the key but is no runfile, so nothing stages it.
+        ctx.actions.write(key_inputs, "@configuration\tF:" + configuration.path + "\n" +
+                                      _runfiles_input_lines(java_runtime.files.to_list() + [ctx.file.guest_test_worker]))
+        core_deployment_classpath_inputs = ctx.actions.declare_file(ctx.label.name + ".runtime-core-deployment-classpath.txt")
+        ctx.actions.write(core_deployment_classpath_inputs, _runfiles_input_lines(core_deployment_classpath.to_list()))
+        staged_inputs = ctx.actions.declare_file(ctx.label.name + ".runtime-staged-inputs.txt")
+        ctx.actions.write(staged_inputs, _runfiles_input_lines(worker_inputs.to_list()))
         identity = ctx.actions.declare_file(ctx.label.name + ".runtime-key")
+
+        # The runfiles path and digest of each file the runtime reads from its runfiles: what they
+        # are synchronized to before each action's request.
+        staged_file_digests = ctx.actions.declare_file(ctx.label.name + ".runtime-staged-file-digests.txt")
+
+        # Bazel's digest of every dev module file: the session's generations compare these.
+        dev_module_digests = ctx.actions.declare_file(ctx.label.name + ".dev-module-digests.txt")
+
+        # The session's structure identity and dev modules, so an action whose session the runtime
+        # already runs reads no application model (TestSessionPlan).
+        test_session_plan = ctx.actions.declare_file(ctx.label.name + ".test-session-plan.json")
+
+        # The runfiles path of each jar of the runtime's system class path, in class path order:
+        # the runtime jar's Class-Path, as model assembly computes it for the key.
+        runtime_class_path = ctx.actions.declare_file(ctx.label.name + ".runtime-class-path.txt")
         runtime_key = struct(
             output = identity,
-            required = required,
+            staged_file_digests = staged_file_digests,
+            dev_module_digests = dev_module_digests,
+            test_session_plan = test_session_plan,
+            runtime_class_path = runtime_class_path,
+            test_classes = ctx.attr.test_classes,
+            key_inputs = key_inputs,
+            core_deployment_classpath = core_deployment_classpath_inputs,
+            staged_inputs = staged_inputs,
             model_inputs = model_candidates,
-            inputs = depset([required, model_candidates, configuration], transitive = [worker_inputs, model_artifacts]),
+            inputs = depset([key_inputs, core_deployment_classpath_inputs, staged_inputs, model_candidates, configuration], transitive = [worker_inputs, core_deployment_classpath, model_artifacts]),
         )
-        runfiles = runfiles.merge(ctx.runfiles(files = [identity, launcher, ctx.file.guest_test_worker]))
-        runtime_runfiles = ctx.actions.declare_file(ctx.label.name + ".runtime-runfiles.txt")
-        ctx.actions.write(runtime_runfiles, "\n".join([
-            file.short_path
-            for file in runfiles.files.to_list()
-        ]) + "\n")
+        runfiles = runfiles.merge(ctx.runfiles(
+            files = [identity, staged_file_digests, dev_module_digests, test_session_plan, runtime_class_path, ctx.file.guest_test_worker, build_properties_file],
+            transitive_files = core_deployment_classpath,
+        ))
+
         worker_launcher = ctx.actions.declare_file(ctx.label.name + "_worker_test.sh")
         ctx.actions.expand_template(
             template = ctx.file._worker_launcher_template,
             output = worker_launcher,
             is_executable = True,
             substitutions = {
+                "%{app_name}": application_name,
+                "%{artifact_paths_file}": artifact_paths_file.short_path,
+                "%{build_properties_file}": build_properties_file.short_path,
+                "%{dev_module_digests}": dev_module_digests.short_path,
                 "%{identity}": identity.short_path,
-                "%{runtime_runfiles}": runtime_runfiles.short_path,
-                "%{runfiles_env}": "\n".join(runfiles_env),
-                "%{launcher}": launcher.short_path,
-                "%{worker_jar}": ctx.file.guest_test_worker.short_path,
-                "%{reports_helper}": ctx.file._reports_helper.short_path,
                 "%{java_home}": java_runtime.java_home_runfiles_path,
+                "%{model_file}": model.short_path,
+                "%{reports_helper}": ctx.file._reports_helper.short_path,
+                "%{runfiles_env}": "\n".join(runfiles_env),
+                "%{runtime_class_path}": runtime_class_path.short_path,
+                "%{runtime_jvm_flags}": " ".join([shell.quote(flag) for flag in runtime_jvm_flags]),
+                "%{runtime_staged_file_digests}": staged_file_digests.short_path,
+                "%{test_session_plan}": test_session_plan.short_path,
+                "%{test_selection}": shell.quote(",".join(ctx.attr.test_classes)),
+                "%{tool_jar}": tool_jar.short_path,
+                "%{worker_jar}": ctx.file.guest_test_worker.short_path,
                 "%{workspace}": ctx.workspace_name,
-                "%{test_args}": _build_test_args(ctx.attr.test_packages, ctx.attr.test_classes, ctx.attr.fail_if_no_tests, ctx.attr.fail_fast, False),
             },
         )
-        runfiles = runfiles.merge(ctx.runfiles(files = [runtime_runfiles]))
         launcher = worker_launcher
 
-    assemble_model_from_parts(ctx, ctx.label.name, model_parts, conditional_classpath, "test", application_name = application_name, output = model, runtime_key = runtime_key)
+    assemble_model_from_parts(
+        ctx,
+        ctx.label.name,
+        model_parts,
+        conditional_classpath,
+        "test",
+        application_name = application_name,
+        test_application = model_root_ids([test_application])[0] if test_application else None,
+        output = model,
+        runtime_key = runtime_key,
+    )
 
     providers = [
         DefaultInfo(executable = launcher, runfiles = runfiles),
@@ -507,11 +584,10 @@ def _test_attrs(integration = False):
             mandatory = True,
             doc = "Internal runtime resolver graph catalog (set by macro).",
         ),
-        "session_lifecycle": attr.label(
-            allow_single_file = [".jar"],
-            doc = "Internal opt-in Quarkus launcher-session lifecycle implementation.",
+        "core_deployment_deps": attr.label(
+            providers = [JavaInfo],
+            doc = "Test-mode runtime infrastructure: bootstrap resolvers plus quarkus-core-deployment (set by macro).",
         ),
-        "session_lifecycle_original": attr.label(providers = [JavaInfo]),
         "quarkus_version": attr.string(doc = "Quarkus version (set by macro)."),
         "test_classes": attr.string_list(
             doc = "Fully-qualified test class names to run (--select-class).",
@@ -541,6 +617,12 @@ def _test_attrs(integration = False):
         attrs.update({
             "build_properties": attr.string_dict(
                 doc = "Declared test-augmentation properties. These are passed as JVM system properties and therefore remain visible while the test runs.",
+            ),
+            "test_application": attr.label(
+                cfg = dependency_cfg,
+                aspects = [quarkus_application_model_aspect],
+                providers = [JavaInfo],
+                doc = "The application under test, when `deps` holds several test targets' tests: every dep that tests an application must test this one, and all of them become its test sources, as a Gradle or Maven module's test classes share one test source set. Without it, `deps` must identify exactly one test target. Test targets of one application that all carry the same test libraries share one module structure, so a reused runtime runs one after another by hot reload.",
             ),
             "_coverage_reporter": attr.label(
                 default = Label("//quarkus/private:bazel_jacoco_reporter"),

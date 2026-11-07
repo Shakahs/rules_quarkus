@@ -1,17 +1,14 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
-# A direct launcher always starts a fresh runtime. The persistent wrapper records
-# its own result; its background server must not overwrite that action's evidence.
-if [ -z "${RULES_QUARKUS_WORKER_ENDPOINT:-}" ]; then
-  if [ -n "${TEST_UNDECLARED_OUTPUTS_DIR:-}" ]; then
-    mkdir -p "$TEST_UNDECLARED_OUTPUTS_DIR"
-    printf 'reused: false\nresult: reuse-disabled\n' >"$TEST_UNDECLARED_OUTPUTS_DIR/runtime-reuse.txt"
-  fi
-  if [ -n "${TEST_UNDECLARED_OUTPUTS_ANNOTATIONS_DIR:-}" ]; then
-    mkdir -p "$TEST_UNDECLARED_OUTPUTS_ANNOTATIONS_DIR"
-    printf 'runtime-reuse.txt\nreused: false\nresult: reuse-disabled\n' >"$TEST_UNDECLARED_OUTPUTS_ANNOTATIONS_DIR/runtime-reuse.part"
-  fi
+# A direct launcher always starts a fresh runtime (reuse_runtime = False).
+if [ -n "${TEST_UNDECLARED_OUTPUTS_DIR:-}" ]; then
+  mkdir -p "$TEST_UNDECLARED_OUTPUTS_DIR"
+  printf 'reused: false\nresult: reuse-disabled\n' >"$TEST_UNDECLARED_OUTPUTS_DIR/runtime-reuse.txt"
+fi
+if [ -n "${TEST_UNDECLARED_OUTPUTS_ANNOTATIONS_DIR:-}" ]; then
+  mkdir -p "$TEST_UNDECLARED_OUTPUTS_ANNOTATIONS_DIR"
+  printf 'runtime-reuse.txt\nreused: false\nresult: reuse-disabled\n' >"$TEST_UNDECLARED_OUTPUTS_ANNOTATIONS_DIR/runtime-reuse.part"
 fi
 
 # Resolve runfiles directory
@@ -171,6 +168,8 @@ _cleanup_test_dirs() {
 trap _cleanup_test_dirs EXIT
 
 (cd "$MODEL_EXEC_ROOT" && "$JAVA" \
+  -XX:+UseCompactObjectHeaders \
+  --enable-preview \
   -Djava.util.logging.manager=org.jboss.logmanager.LogManager \
   -jar "$TOOL_JAR" \
   augmentation \
@@ -208,6 +207,12 @@ fi
 TEST_PROJECT_DIR="$MODEL_DIR/project"
 mkdir -p "$TEST_PROJECT_DIR/src/main" "$TEST_PROJECT_DIR/target"
 
+# The application an integration test launches gets the JVM's object layout too: an AOT cache
+# loads only in a JVM with the object header layout it was trained with.
+if [ "$TEST_KIND" = "integration" ]; then
+  export QUARKUS_TEST_ARG_LINE="${QUARKUS_TEST_ARG_LINE:-} -XX:+UseCompactObjectHeaders"
+fi
+
 # Quarkus trains build-phase AOT caches from the package directory and records relative JAR
 # paths. Its integration launcher inherits this JVM's working directory. Present the same
 # package layout in the existing writable test project, without modifying the runfiles.
@@ -219,7 +224,7 @@ if [ "$TEST_KIND" = "integration" ] && [ "$ARTIFACT_TYPE" = "jar" ] &&
     echo "ERROR: AOT cache is missing its training-time JAR timestamps: $AOT_PACKAGE_DIR" >&2
     exit 1
   fi
-  "$JAVA" -cp "$TOOL_JAR" com.clementguillot.quarkifier.augmentation.AotCachePackage \
+  "$JAVA" -XX:+UseCompactObjectHeaders --enable-preview -cp "$TOOL_JAR" com.clementguillot.quarkifier.augmentation.AotCachePackage \
     "$AOT_PACKAGE_DIR" "$TEST_PROJECT_DIR" || exit 1
   ARTIFACT_PATH="$TEST_PROJECT_DIR/$(basename "$ARTIFACT_PATH")"
   export QUARKUS_TEST_ARG_LINE="${QUARKUS_TEST_ARG_LINE:-} -XX:AOTMode=on -XX:AOTCache=app.aot"
@@ -275,6 +280,7 @@ source "${WORKSPACE_DIR}/%{reports_helper}"
 # Bazel instruments local jars before the test starts. Its runner jar is used
 # only for the matching offline JaCoCo runtime; ConsoleLauncher remains main.
 TEST_JVM_ARGS=(
+  "-XX:+UseCompactObjectHeaders"
   "-Djava.util.logging.manager=org.jboss.logmanager.LogManager"
 )
 if [ "$TEST_KIND" = "integration" ]; then
@@ -332,9 +338,6 @@ JAVA_ARGS_FILE=$(mktemp "$TEST_TMPDIR/java-args.XXXXXX")
 {
   printf '%s\n' "-cp"
   printf '"'
-  if [ -n "${RULES_QUARKUS_WORKER_ENDPOINT:-}" ]; then
-    printf '%s:' "${WORKSPACE_DIR}/%{guest_test_worker}" | _argfile_escape
-  fi
   if [ "$COVERAGE_ENABLED" = "true" ]; then
     printf '%s:' "$JACOCO_RUNNER" | _argfile_escape
   fi
@@ -344,11 +347,6 @@ JAVA_ARGS_FILE=$(mktemp "$TEST_TMPDIR/java-args.XXXXXX")
 
 TEST_MAIN=(org.junit.platform.console.ConsoleLauncher)
 TEST_REQUEST_ARGS=($TEST_ARGS "--reports-dir=$REPORTS_DIR")
-if [ -n "${RULES_QUARKUS_WORKER_ENDPOINT:-}" ]; then
-  TEST_JVM_ARGS+=("-Drules.quarkus.test.reuse-application=true" "--add-opens=java.base/java.util=ALL-UNNAMED")
-  TEST_MAIN=(com.clementguillot.quarkifier.testing.runtime.GuestTestWorker)
-  TEST_REQUEST_ARGS=(serve "$RULES_QUARKUS_WORKER_ENDPOINT")
-fi
 
 (cd "$TEST_PROJECT_DIR" && "$JAVA" "@$JAVA_ARGS_FILE" \
   --add-opens=java.base/java.lang=ALL-UNNAMED \
@@ -365,6 +363,7 @@ fi
 FINAL_EXIT=$?
 
 rm -f "$JAVA_ARGS_FILE" "$MODEL_APP_CP_FILE"
+_save_soci_snapshotter_log
 
 # Publish JUnit's real test suites to Bazel. A reporting failure can fail an
 # otherwise successful test, but never replaces or hides a JUnit failure.
