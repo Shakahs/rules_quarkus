@@ -97,28 +97,23 @@ use_repo(
 # JVM dependencies
 bazel_dep(name = "rules_java", version = "9.9.0")
 
+# This module's own builds and tests run on the Zulu CRaC JDK (tools/jdk/extensions.bzl,
+# tools/java27.bazelrc); a consumer registers its own JDK.
+zulu_crac_jdk = use_extension("//tools/jdk:extensions.bzl", "zulu_crac_jdk", dev_dependency = True)
+use_repo(zulu_crac_jdk, "zulu_crac_jdk", "zulu_crac_jdk_toolchain_config_repo")
+
+register_toolchains(
+    "@zulu_crac_jdk_toolchain_config_repo//:all",
+    dev_dependency = True,
+)
+
 bazel_dep(name = "rules_jvm_external", version = "6.10")
 
 # The worker protocol, for the incremental Scala.js module tool (//scalajs).
 bazel_dep(name = "bazel_worker_java", version = "0.0.11")
-bazel_dep(name = "protobuf", version = "33.4")
-bazel_dep(name = "bazel_remote_apis", version = "")
-bazel_dep(name = "grpc", version = "1.80.0")
-git_override(
-    module_name = "bazel_remote_apis",
-    remote = "https://github.com/bazelbuild/remote-apis.git",
-    commit = "c2c07e3d718d3d490a4958344d9c3e47de0bfaf3",
-)
 
 # Quarkus 3.39 dependencies
 maven = use_extension("@rules_jvm_external//:extensions.bzl", "maven")
-maven.install(
-    name = "maven_test_worker",
-    artifacts = ["com.github.stefanbirkner:system-lambda:1.2.1"],
-    fetch_sources = True,
-)
-use_repo(maven, "maven_test_worker")
-
 maven.install(
     name = "maven_3_39",
     artifacts = [
@@ -188,8 +183,8 @@ maven.install(
         "org.scala-js:scalajs-linker-interface_2.13:1.22.0",
         "org.scala-js:scalajs-logging_2.13:1.2.0",
         # Test toolchain: a compiler, its bridge, and a Scala.js standard library.
-        "org.scala-lang:scala3-sbt-bridge:3.9.0",
-        "org.scala-lang:scala3-library_sjs1_3:3.9.0",
+        "org.scala-lang:scala3-sbt-bridge:3.10.0",
+        "org.scala-lang:scala3-library_sjs1_3:3.10.0",
         "org.scala-js:scalajs-library_2.13:1.22.0",
         # Test framework
         "org.junit.platform:junit-platform-launcher:6.0.3",

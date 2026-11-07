@@ -2,11 +2,9 @@ package com.clementguillot.quarkifier;
 
 import static com.clementguillot.quarkifier.dev.PreparationPhaseLog.logPreparationPhase;
 
-import com.clementguillot.quarkifier.dev.DevSession;
 import com.clementguillot.quarkifier.dev.TestRuntimeSession;
 import com.clementguillot.quarkifier.file.TabSeparatedManifestReader;
 import com.clementguillot.quarkifier.file.VirtualThreadFileOperations;
-import com.clementguillot.quarkifier.model.transport.TestSessionPlan;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -17,22 +15,24 @@ import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.StructuredTaskScope;
 import java.util.concurrent.StructuredTaskScope.Subtask;
-import java.util.function.Function;
 import java.util.stream.Stream;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Option;
 
 /**
- * Prepares a Bazel test action's request to the guest's resident Quarkus test-mode runtime ({@link
- * TestRuntimeSession}), and, for the action that starts the runtime, the jar its JVM runs.
+ * Prepares the Quarkus test-mode session a Bazel test action's JVM runs, and the jar that JVM
+ * starts from ({@link TestRuntimeSession}).
  */
 @Command(
     name = "test-runtime",
-    description = "Prepare a test action's request to the resident Quarkus test-mode runtime.",
+    description = "Prepare the Quarkus test-mode session and runtime jar of a test action's JVM.",
     mixinStandardHelpOptions = true)
 public final class TestRuntimeCommand implements Callable<Integer> {
 
-  @Option(names = "--runtime-dir", required = true, description = "The runtime's directory.")
+  @Option(
+      names = "--runtime-dir",
+      required = true,
+      description = "The directory the session and the runtime jar are written into.")
   private Path runtimeDirectory;
 
   @Option(
@@ -42,10 +42,11 @@ public final class TestRuntimeCommand implements Callable<Integer> {
   private Path applicationModel;
 
   @Option(
-      names = "--session-plan",
+      names = "--test-classes",
       required = true,
-      description = "The session's structure identity and dev modules, from model assembly.")
-  private Path sessionPlanFile;
+      split = ",",
+      description = "The fully qualified names of the classes the session's tests are drawn from.")
+  private List<String> testClasses;
 
   @Option(
       names = "--artifact-paths-file",
@@ -62,7 +63,9 @@ public final class TestRuntimeCommand implements Callable<Integer> {
   @Option(
       names = "--runtime-runfiles",
       required = true,
-      description = "The runfiles the runtime staged when it started.")
+      description =
+          "This action's runfiles where the test JVM reads them: mounted at the same path in every"
+              + " action.")
   private Path runtimeRunfiles;
 
   @Option(names = "--app-name", required = true, description = "The application's display name.")
@@ -74,131 +77,85 @@ public final class TestRuntimeCommand implements Callable<Integer> {
   private Path buildPropertiesFile;
 
   @Option(
+      names = "--core-deployment-class-path-file",
+      required = true,
+      description =
+          "The runfiles path of each core deployment jar, one per line, in class path order.")
+  private Path coreDeploymentClassPathFile;
+
+  @Option(
       names = "--request-output",
       required = true,
-      description = "Where the runtime request properties are written.")
+      description = "Where the request properties naming the session are written.")
   private Path requestOutput;
 
   @Option(
       names = "--runtime-jar-output",
-      description = "Where the runtime JVM's jar is written, for the action starting the runtime.")
+      required = true,
+      description = "Where the jar the test JVM starts from is written.")
   private Path runtimeJarOutput;
 
   @Option(
-      names = "--runtime-class-path-file",
-      description =
-          "The runfiles path of each jar of the runtime's system class path, one per line, in class"
-              + " path order.")
-  private Path runtimeClassPathFile;
-
-  @Option(
-      names = "--synchronize-runtime-runfiles",
+      names = "--test-mode-runtime-jar",
       required = true,
-      description = "The runfiles path and digest of every file --runtime-runfiles must hold.")
-  private Path stagedFileDigestsFile;
-
-  @Option(names = "--worker-jar", description = "The guest test worker jar, staged.")
-  private Path workerJar;
-
-  @Option(names = "--worker-main-class", description = "The guest test worker's main class.")
-  private String workerMainClass;
+      description = "The test-mode runtime's jar, in --runtime-runfiles.")
+  private Path testModeRuntimeJar;
 
   @Option(
-      names = "--dev-module-digests",
-      description =
-          "Tab-separated <model path>/<path in the module>\\t<digest> lines of the dev module files.")
-  private Path devModuleDigestsFile;
+      names = "--test-mode-runtime-main-class",
+      required = true,
+      description = "The test-mode runtime's main class.")
+  private String testModeRuntimeMainClass;
 
   @Override
   public Integer call() throws Exception {
     logPreparationPhase("reading the action's inputs");
-    if (runtimeJarOutput != null
-        && (runtimeClassPathFile == null || workerJar == null || workerMainClass == null)) {
-      throw new IllegalArgumentException(
-          "--runtime-jar-output requires --runtime-class-path-file, --worker-jar and"
-              + " --worker-main-class");
-    }
-    TestSessionPlan sessionPlan;
     Map<String, Path> artifactPaths;
     Map<String, String> buildProperties;
-    Map<String, String> moduleFileDigests;
-    List<Path> runtimeClassPath;
+    List<Path> coreDeploymentClassPath;
     // Each of the action's inputs is read on a virtual thread of its own.
     try (var actionInputReads = StructuredTaskScope.open()) {
-      Subtask<TestSessionPlan> sessionPlanRead =
-          actionInputReads.fork(() -> TestSessionPlan.read(sessionPlanFile));
       Subtask<Map<String, Path>> artifactPathsRead =
           actionInputReads.fork(() -> readArtifactPaths(artifactPathsFile));
       Subtask<Map<String, String>> buildPropertiesRead =
           actionInputReads.fork(() -> BuildProperties.load(buildPropertiesFile));
-      Subtask<Map<String, String>> moduleFileDigestsRead =
-          actionInputReads.fork(() -> readModuleFileDigests(devModuleDigestsFile));
-      Subtask<List<Path>> runtimeClassPathRead =
-          runtimeJarOutput == null
-              ? null
-              : actionInputReads.fork(() -> readRuntimeClassPath(runtimeClassPathFile));
+      Subtask<List<Path>> coreDeploymentClassPathRead =
+          actionInputReads.fork(() -> readCoreDeploymentClassPath(coreDeploymentClassPathFile));
       VirtualThreadFileOperations.joinFileOperations(actionInputReads);
-      sessionPlan = sessionPlanRead.get();
       artifactPaths = artifactPathsRead.get();
       buildProperties = buildPropertiesRead.get();
-      moduleFileDigests = moduleFileDigestsRead.get();
-      runtimeClassPath = runtimeClassPathRead == null ? null : runtimeClassPathRead.get();
+      coreDeploymentClassPath = coreDeploymentClassPathRead.get();
     }
-    // The session's dev modules are staged with the runtime's other files, and the session links
-    // their staged copies.
-    TestRuntimeSession.StagedDevModules devModules =
-        TestRuntimeSession.stagedDevModules(
-            sessionPlan, artifactPaths, moduleFileDigests, actionRunfiles);
-    logPreparationPhase("synchronizing the runtime's runfiles");
-    TestRuntimeSession.synchronizeRuntimeRunfiles(
-        stagedFileDigestsFile, devModules, actionRunfiles, runtimeRunfiles);
-    logPreparationPhase("synchronized the runtime's runfiles");
-    List<DevSession.Module> modules =
-        DevSession.resolveModules(
-            sessionPlan.modules(), devModules.stagedDirectories(runtimeRunfiles));
-    var inputs =
+    TestRuntimeSession.prepare(
         new TestRuntimeSession.ActionInputs(
             runtimeDirectory,
             applicationModel,
-            sessionPlan,
+            testClasses,
             artifactPaths,
             actionRunfiles,
             runtimeRunfiles,
             applicationName,
             buildProperties,
-            moduleFileDigests);
-    TestRuntimeSession.RuntimeJarOutput runtimeJar =
-        runtimeJarOutput == null
-            ? null
-            : new TestRuntimeSession.RuntimeJarOutput(
-                runtimeClassPath, workerJar, workerMainClass, runtimeJarOutput);
-    TestRuntimeSession.prepare(inputs, modules, requestOutput, runtimeJar);
-    logPreparationPhase("request written");
+            coreDeploymentClassPath),
+        requestOutput,
+        new TestRuntimeSession.RuntimeJarOutput(
+            testModeRuntimeJar, testModeRuntimeMainClass, runtimeJarOutput));
+    logPreparationPhase("session and runtime jar written");
     return 0;
   }
 
-  /** The runtime's system class path, each runfiles path resolved in the runtime's runfiles. */
-  private List<Path> readRuntimeClassPath(Path file) throws IOException {
+  /** The core deployment jars, each runfiles path resolved where the test JVM reads it. */
+  private List<Path> readCoreDeploymentClassPath(Path file) throws IOException {
     try (Stream<String> jars = Files.lines(file, StandardCharsets.UTF_8)) {
       return jars.filter(jar -> !jar.isEmpty()).map(runtimeRunfiles::resolve).toList();
     }
   }
 
-  /** The dev module files' digests model assembly recorded, or none without the file. */
-  private static Map<String, String> readModuleFileDigests(Path file) throws IOException {
-    return file == null ? Map.of() : readTabSeparatedEntries(file, digest -> digest);
-  }
-
+  /** The {@code <model path>\t<path in this action's runfiles>} entries; a later one replaces. */
   private static Map<String, Path> readArtifactPaths(Path file) throws IOException {
-    return readTabSeparatedEntries(file, Path::of);
-  }
-
-  /** The {@code <key>\t<value>} entries of {@code file}; a later entry replaces an earlier one. */
-  private static <V> Map<String, V> readTabSeparatedEntries(
-      Path file, Function<String, V> parseValue) throws IOException {
-    var values = new HashMap<String, V>();
+    var values = new HashMap<String, Path>();
     for (Map.Entry<String, String> entry : TabSeparatedManifestReader.readEntries(file)) {
-      values.put(entry.getKey(), parseValue.apply(entry.getValue()));
+      values.put(entry.getKey(), Path.of(entry.getValue()));
     }
     return Map.copyOf(values);
   }

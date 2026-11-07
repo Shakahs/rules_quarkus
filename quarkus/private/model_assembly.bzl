@@ -120,7 +120,7 @@ def merge_application_model_parts(parts):
         model_private_targets = unique([target for part in parts for target in part.model_private_targets]),
     )
 
-def assemble_model_from_parts(ctx, name, parts, conditional_classpath, mode, application_name = None, test_application = None, output = None, runtime_key = None):
+def assemble_model_from_parts(ctx, name, parts, conditional_classpath, mode, application_name = None, test_application = None, output = None):
     """Assembles one lifecycle-specific model from its parts.
 
     Args:
@@ -133,7 +133,6 @@ def assemble_model_from_parts(ctx, name, parts, conditional_classpath, mode, app
         test_application: For a TEST model holding several test targets' tests, the root id of
             the application they test.
         output: Optional predeclared model output.
-        runtime_key: Optional runtime input mappings and key output, using worker input digests.
 
     Returns:
         The declared canonical application-model JSON file.
@@ -185,20 +184,6 @@ def assemble_model_from_parts(ctx, name, parts, conditional_classpath, mode, app
         args.add("--test-application=" + test_application)
     args.add("--producer-version", RULES_VERSION)
     args.add("--output", output)
-    if runtime_key:
-        args.add("--runtime-key-output", runtime_key.output)
-        args.add("--runtime-key-inputs", runtime_key.key_inputs)
-        args.add("--runtime-core-deployment-classpath", runtime_key.core_deployment_classpath)
-        args.add("--runtime-staged-inputs", runtime_key.staged_inputs)
-        args.add("--runtime-model-inputs", runtime_key.model_inputs)
-        args.add("--runtime-staged-file-digests-output", runtime_key.staged_file_digests)
-        args.add("--dev-module-digests-output", runtime_key.dev_module_digests)
-        args.add("--test-session-plan-output", runtime_key.test_session_plan)
-        args.add("--runtime-class-path-output", runtime_key.runtime_class_path)
-        args.add_joined("--test-classes", runtime_key.test_classes, join_with = ",")
-        args.add("--workspace-name", ctx.workspace_name)
-    args.use_param_file("@%s", use_always = True)
-    args.set_param_file_format("multiline")
 
     java_runtime = ctx.attr._java_runtime[java_common.JavaRuntimeInfo]
     startup_args = ctx.actions.args()
@@ -207,10 +192,7 @@ def assemble_model_from_parts(ctx, name, parts, conditional_classpath, mode, app
     startup_args.add(ctx.file.quarkifier_tool)
     ctx.actions.run(
         executable = java_runtime.java_executable_exec_path,
-        exec_group = "model_assembly" if runtime_key else None,
         arguments = [startup_args, args],
-        tools = depset([ctx.file.quarkifier_tool], transitive = [java_runtime.files]),
-        execution_requirements = {"supports-workers": "1", "requires-worker-protocol": "proto"},
         inputs = depset(
             direct = [
                 ctx.file.quarkifier_tool,
@@ -229,9 +211,9 @@ def assemble_model_from_parts(ctx, name, parts, conditional_classpath, mode, app
                 local_deployments_file,
                 local_runtime_aliases_file,
             ],
-            transitive = [all_fragments, runtime_classpath, depset(ctx.files.platform_properties), java_runtime.files] + ([runtime_key.inputs] if runtime_key else []),
+            transitive = [all_fragments, runtime_classpath, depset(ctx.files.platform_properties), java_runtime.files],
         ),
-        outputs = [output] + ([runtime_key.output, runtime_key.staged_file_digests, runtime_key.dev_module_digests, runtime_key.test_session_plan, runtime_key.runtime_class_path] if runtime_key else []),
+        outputs = [output],
         mnemonic = "QuarkusModelAssembly",
         progress_message = "Assembling explicit Quarkus application model for %{label}",
     )

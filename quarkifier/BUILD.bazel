@@ -3,9 +3,6 @@ load("@rules_java//java:java_library.bzl", "java_library")
 load("@rules_java//java:java_test.bzl", "java_test")
 load("//quarkifier:quarkifier.bzl", "quarkifier_targets")
 
-# The guest test worker, which runs without the Quarkifier, compiles in its file operations.
-exports_files(["src/main/java/com/clementguillot/quarkifier/file/VirtualThreadFileOperations.java"])
-
 java_library(
     name = "workspace_classes_merger_lib",
     srcs = ["workspace_classes_merger/WorkspaceClassesMerger.java"],

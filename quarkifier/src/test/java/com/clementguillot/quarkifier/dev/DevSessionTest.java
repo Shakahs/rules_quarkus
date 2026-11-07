@@ -2,7 +2,6 @@ package com.clementguillot.quarkifier.dev;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -396,38 +395,6 @@ class DevSessionTest {
   }
 
   @Test
-  void structureIdentity_isTheSameForEveryTestTargetSetOfOneApplication() throws Exception {
-    Path app = bazelDirectory("app", "a");
-    Path firstTests = bazelDirectory("first-tests", "d");
-    Path secondTests = bazelDirectory("second-tests", "e");
-    var nodes = List.of(applicationNode(app));
-    var severalTestTargets =
-        testModel(nodes, List.of(firstTests.toString(), secondTests.toString()));
-    var oneTestTarget = testModel(nodes, List.of(secondTests.toString()));
-
-    assertEquals(
-        TestRuntimeSession.structureIdentity(
-            oneTestTarget, sessionModuleDeclarations(oneTestTarget), "jdk/lib/modules\tjdk/3"),
-        TestRuntimeSession.structureIdentity(
-            severalTestTargets,
-            sessionModuleDeclarations(severalTestTargets),
-            "jdk/lib/modules\tjdk/3"));
-  }
-
-  @Test
-  void structureIdentity_differsForADifferentStagedFile() throws Exception {
-    Path app = bazelDirectory("app", "a");
-    Path tests = bazelDirectory("tests", "d");
-    var model = testModel(List.of(applicationNode(app)), List.of(tests.toString()));
-
-    assertNotEquals(
-        TestRuntimeSession.structureIdentity(
-            model, sessionModuleDeclarations(model), "_main/web/library.jar\tfirst-library/9"),
-        TestRuntimeSession.structureIdentity(
-            model, sessionModuleDeclarations(model), "_main/web/library.jar\tsecond-library/9"));
-  }
-
-  @Test
   void selectTestClassOutputs_keepsTheTestTargetsHoldingTheSelectedClasses() throws Exception {
     Path app = bazelDirectory("app", "a");
     Path firstTests = bazelDirectory("first-tests", "d");
@@ -443,9 +410,6 @@ class DevSessionTest {
     assertEquals(
         List.of(new DevSession.Module(secondTests.toString(), "test-classes", secondTests.toRealPath())),
         DevSession.testModules(selected, DevSession.modules(selected, Map.of()), Map.of()));
-    assertEquals(
-        TestRuntimeSession.structureIdentity(suite, sessionModuleDeclarations(suite), ""),
-        TestRuntimeSession.structureIdentity(selected, sessionModuleDeclarations(selected), ""));
   }
 
   @Test
@@ -487,12 +451,6 @@ class DevSessionTest {
         workspaceApplication.classpath(),
         workspaceApplication.workspaceModuleId(),
         workspaceApplication.bazelLabel());
-  }
-
-  /** The modules a test runtime's session holds for {@code testModel}: its own, then its tests'. */
-  private static List<DevModuleDeclaration> sessionModuleDeclarations(
-      BazelApplicationModel testModel) {
-    return DevSession.sessionModuleDeclarations(testModel, testModel);
   }
 
   @Test

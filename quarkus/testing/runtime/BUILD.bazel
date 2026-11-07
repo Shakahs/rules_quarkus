@@ -1,32 +1,8 @@
-load("@rules_java//java:java_single_jar.bzl", "java_single_jar")
-
-exports_files([
-    "DirectLauncherRequestTest.java",
-    "DisabledTestClassRequestTest.java",
-    "FailedTestClassRequestTest.java",
-    "FirstTestClassRequestTest.java",
-    "FixtureLibraryRequestTest.java",
-    "GuestTestWorker.java",
-    "JUnitXmlTestReport.java",
-    "NativeTestLauncherTest.java",
-    "PackageOnlyModule.java",
-    "QuarkusTestModeRuntime.java",
-    "RequestFixtureLibrary.java",
-    "SecondTestClassRequestTest.java",
-    "SessionApplicationLifecycle.java",
-    "TestClassRequestRecord.java",
-    "TestModeRuntimeWorker.java",
-])
-
-# Package the worker infrastructure as one runtime artifact. Its native Bazel
-# proto targets are not Maven application-model nodes.
-java_single_jar(
-    name = "worker_support",
-    testonly = True,
-    deps = [
-        "@bazel_worker_java//:worker_protocol_java_proto",
-        "@bazel_worker_java//src/main/java/com/google/devtools/build/lib/worker:work_request_handlers",
-        "@maven_test_worker//:com_github_stefanbirkner_system_lambda",
+exports_files(
+    [
+        "JUnitXmlTestReport.java",
+        "QuarkusTestModeRuntime.java",
+        "TestModeRuntimeMain.java",
     ],
     visibility = ["//visibility:public"],
 )

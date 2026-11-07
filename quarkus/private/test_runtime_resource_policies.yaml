@@ -1,0 +1,18 @@
+# OpenJDK CRaC resource policies of the idle Quarkus test-mode JVM (jdk.crac.resource-policies,
+# https://github.com/CRaC/docs/blob/master/fd-policies.md), read when the test checkpoint action
+# checkpoints it and when a test action restores it (test_worker_launcher.sh.tpl).
+#
+# The JVM opens every runfile through the path the launcher mounts the action's runfiles at, and
+# keeps its runtime directory on a RAM file system, both below /tmp/rules-quarkus. A file it holds
+# open there stays open in the checkpoint, as the JDK leaves the files on its class path: the
+# checkpoint engine opens it again in the restored JVM, where the test action has mounted its own
+# runfiles, which hold the suite's test libraries as the checkpoint action's do, and unpacked the
+# checkpoint's runtime directory, at the same paths.
+type: file
+path: /tmp/rules-quarkus/**
+action: ignore
+warn: false
+---
+# A socket the JVM holds open through the JDK is closed for the checkpoint.
+type: socket
+action: close

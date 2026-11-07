@@ -413,46 +413,32 @@ def _write_conditional_build(rctx, all_jars):
     return _write_jar_build(rctx, "conditional", all_jars)
 
 def _write_test_mode_runtime_build(rctx):
-    """Builds the guest test worker: the resident Quarkus test-mode runtime and its client."""
+    """Builds the test JVM's entry point: Quarkus test mode running a test action's classes."""
     rctx.file("testing/BUILD.bazel", content = """\
-load("@rules_java//java:java_import.bzl", "java_import")
 load("@rules_java//java:java_library.bzl", "java_library")
 load("@rules_java//java:java_single_jar.bzl", "java_single_jar")
 package(default_visibility = ["//visibility:public"])
-java_import(
-    name = "worker_support",
-    testonly = True,
-    jars = ["@com_clementguillot_rules_quarkus//quarkus/testing/runtime:worker_support"],
-)
-# The runtime's JVM runs the worker beside the core deployment closure, which provides these
-# Quarkus APIs; the worker jar must not carry a second copy of them.
+# The test JVM runs the entry point beside the core deployment closure, which provides these
+# Quarkus APIs; the entry point's jar must not carry a second copy of them.
 java_library(
     name = "quarkus_test_mode_api",
     neverlink = True,
     exports = ["//deployment:core"],
 )
 java_library(
-    name = "guest_test_worker_classes",
+    name = "test_mode_runtime_classes",
     testonly = True,
     srcs = [
-        "@com_clementguillot_rules_quarkus//quarkus/testing/runtime:GuestTestWorker.java",
         "@com_clementguillot_rules_quarkus//quarkus/testing/runtime:JUnitXmlTestReport.java",
         "@com_clementguillot_rules_quarkus//quarkus/testing/runtime:QuarkusTestModeRuntime.java",
-        "@com_clementguillot_rules_quarkus//quarkus/testing/runtime:TestModeRuntimeWorker.java",
-        "@com_clementguillot_rules_quarkus//quarkifier:src/main/java/com/clementguillot/quarkifier/file/VirtualThreadFileOperations.java",
+        "@com_clementguillot_rules_quarkus//quarkus/testing/runtime:TestModeRuntimeMain.java",
     ],
-    # VirtualThreadFileOperations uses StructuredTaskScope, a preview API in Java 25; the runtime's
-    # JVM and the launcher's worker JVMs enable preview features.
-    javacopts = ["--enable-preview"],
-    deps = [
-        ":quarkus_test_mode_api",
-        ":worker_support",
-    ],
+    deps = [":quarkus_test_mode_api"],
 )
 java_single_jar(
-    name = "guest_test_worker",
+    name = "test_mode_runtime",
     testonly = True,
-    deps = [":guest_test_worker_classes"],
+    deps = [":test_mode_runtime_classes"],
 )
 """)
 
@@ -485,7 +471,7 @@ load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_dev_impl.bzl", 
 load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_extension_impl.bzl", "quarkus_extension_runtime_rule")
 load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_native_app_impl.bzl", "quarkus_native_app_rule")
 load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_native_container_app_impl.bzl", "quarkus_native_container_app_rule")
-load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_test_impl.bzl", _quarkus_integration_test = "quarkus_integration_test", _quarkus_test = "quarkus_test")
+load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_test_impl.bzl", _quarkus_integration_test = "quarkus_integration_test", _quarkus_test = "quarkus_test", _quarkus_test_checkpoint = "quarkus_test_checkpoint")
 load("@com_clementguillot_rules_quarkus//quarkus/private:versions.bzl", "DEFAULT_NATIVE_BUILDER_IMAGE")
 load("@rules_java//java:java_library.bzl", "java_library")
 
@@ -511,6 +497,10 @@ _TEST_INFRASTRUCTURE_DEPS = [
 # Digest-pinned so the native-image toolchain is part of the action key
 # (a mutable tag lets the same cache key cover different GraalVM versions).
 _DEFAULT_BUILDER_IMAGE = DEFAULT_NATIVE_BUILDER_IMAGE
+
+# The test checkpoint a suite's quarkus_test targets restore (`checkpoint`): an action running a
+# quarkus_test whose application has started, checkpointed with its Dev Services' state.
+quarkus_test_checkpoint = _quarkus_test_checkpoint
 
 def _declare_quarkus_codegen(name, srcs, deps, exports, runtime_deps, resources, source_roots, mode,
                              build_properties, resource_strip_prefix, application_name,
@@ -818,30 +808,14 @@ def quarkus_test(name, srcs = None, deps = None, test_packages = None, test_clas
         kwargs,
     )
 
-    prepared.kwargs["guest_test_worker"] = "@rules_quarkus//testing:guest_test_worker"
+    prepared.kwargs["test_mode_runtime"] = "@rules_quarkus//testing:test_mode_runtime"
     prepared.kwargs["core_deployment_deps"] = _CORE_DEPLOYMENT_DEPS
-    prepared.kwargs.setdefault("reuse_runtime", True)
     execution_properties = dict(prepared.kwargs.get("exec_properties", {{}}))
+    # The test JVM mounts its runfiles and runtime directory at fixed paths and runs the Dev
+    # Services' containers: a Firecracker VM, as root.
     execution_properties.setdefault("test.workload-isolation-type", "firecracker")
-    execution_properties.setdefault("test.recycle-runner", "true")
-    execution_properties.setdefault("test.allow-remote-snapshots", "true")
-    execution_properties.setdefault("test.preserve-workspace", "true")
     execution_properties.setdefault("test.EstimatedFreeDiskBytes", "20GB")
     execution_properties["test.enable-vfs"] = "false"
-    if prepared.kwargs["reuse_runtime"]:
-        # Consecutive test actions land on different executors and reach the resident runtime by
-        # resuming the newest VM snapshot. BuildBuddy's defaults save a feature-branch snapshot
-        # only when none exists, and keep resuming that first one; these are its documented
-        # settings for resuming the most recent run.
-        execution_properties.setdefault("test.remote-snapshot-save-policy", "always")
-        execution_properties.setdefault("test.snapshot-read-policy", "newest")
-        # The next test is queued as soon as one finishes, while its executor still saves the
-        # snapshot: give that executor the scheduler's head start (capped by BuildBuddy's
-        # remote_execution.max_scheduling_delay, 5 s) so the next test resumes its local snapshot.
-        execution_properties.setdefault("test.runner-recycling-max-wait", "5s")
-        execution_properties["model_assembly.preserve-workspace"] = "true"
-        execution_properties["model_assembly.clean-workspace-inputs"] = "*"
-        execution_properties["model_assembly.enable-vfs"] = "false"
     prepared.kwargs["exec_properties"] = execution_properties
     _quarkus_test(
         name = name,

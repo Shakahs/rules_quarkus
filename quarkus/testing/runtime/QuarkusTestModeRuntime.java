@@ -1,38 +1,29 @@
 package com.clementguillot.quarkifier.testing.runtime;
 
-import com.clementguillot.quarkifier.file.VirtualThreadFileOperations;
 import io.quarkus.bootstrap.BootstrapConstants;
 import io.quarkus.bootstrap.classloading.QuarkusClassLoader;
 import io.quarkus.deployment.dev.DevModeContext;
 import io.quarkus.deployment.dev.DevModeMain;
 import io.quarkus.dev.testing.results.TestRunResultsInterface;
-import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.lang.reflect.InvocationTargetException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.List;
 import java.util.Optional;
-import java.util.concurrent.TimeUnit;
-import java.util.stream.Stream;
 
 /**
- * Upstream's Quarkus test mode ({@code quarkus:test}) running in the guest's resident JVM.
+ * Upstream's Quarkus test mode ({@code quarkus:test}) in the test JVM: continuous testing, which
+ * runs tests on demand and is otherwise idle.
  *
  * <p>{@link DevModeMain} starts {@code IsolatedTestModeMain} in the augmentation class loader of
- * the session's {@code CuratedApplication}, exactly as Maven's {@code quarkus:test} does. Tests run
- * through that runtime's {@code TestSupport.runSpecificTestSynchronously}, the entry point Quarkus's
- * own Dev UI and Dev MCP use for one-shot test runs, and their results come back through the
- * development-mode SPI's cross-class-loader interfaces.
- *
- * <p>An action of the running session's structure has published its classes as the session's next
- * generation; {@link #switchToPublishedGeneration} runs Quarkus's scan, inside which the session's
- * {@code GenerationSwitch} moves the session to it, as dev mode's hot reload does. An action of
- * another structure starts a new session: {@link #startSession} closes the running one and starts
- * test mode again in this JVM. Dev Services survive that through Quarkus's {@code
- * RunningDevServicesRegistry}, which lives in the system class loader.
+ * the session's {@code CuratedApplication}, exactly as Maven's {@code quarkus:test} does. Test
+ * mode's {@code TestHandler} starts continuous testing, whose first run runs the selection {@code
+ * quarkus:test -Dtest} names through {@code quarkus-internal.test.specific-selection}. Later runs
+ * are {@code TestSupport.runSpecificTestSynchronously}, the entry point Quarkus's own Dev UI and Dev
+ * MCP use for one-shot test runs. Results come back through the development-mode SPI's
+ * cross-class-loader interfaces.
  */
-final class QuarkusTestModeRuntime implements AutoCloseable {
+final class QuarkusTestModeRuntime {
 
   /**
    * The system property naming the session directory to the session's {@code GenerationSwitch}
@@ -45,44 +36,24 @@ final class QuarkusTestModeRuntime implements AutoCloseable {
       "quarkus-internal.test.specific-selection";
 
   private static final String TEST_SUPPORT = "io.quarkus.deployment.dev.testing.TestSupport";
-  private static final String RUNTIME_UPDATES_PROCESSOR =
-      "io.quarkus.deployment.dev.RuntimeUpdatesProcessor";
-  private static final String ACTIVE_STRUCTURE = "active-structure";
-  private static final String SESSIONS = "sessions";
-  private static final long SHUTDOWN_SECONDS = 60;
 
-  private final Path runtimeDirectory;
-  private DevModeMain testMode;
   private Thread testModeThread;
   private volatile Throwable testModeFailure;
   private ClassLoader augmentationClassLoader;
-  private Path session;
-
-  QuarkusTestModeRuntime(Path runtimeDirectory) {
-    this.runtimeDirectory = runtimeDirectory;
-  }
 
   /**
-   * Closes the running session, if any, starts test mode for {@code newSession} with {@code
-   * selection} as its tests, and returns the results of test mode's first run.
+   * Starts test mode for {@code session}, with {@code firstRunSelection} as its first run's tests,
+   * and returns that run's results once it has completed.
    *
-   * <p>Test mode's {@code TestHandler} always starts continuous testing, whose first run runs the
-   * selection {@code quarkus:test -Dtest} names through {@code quarkus-internal.test.specific-
-   * selection}; that run is this request's. Continuous testing is then paused, as the test
-   * console's pause key does, so later requests' generation switches start no background run:
-   * those requests run their tests through {@link #runTests}.
-   *
-   * @param newSession the session directory
-   * @param structure the session's structure identity
+   * @param session the session directory
    * @param applicationModel the session's serialized application model
    * @param contextFile the session's serialized test-mode context
-   * @param selection test classes, comma-separated, as Quarkus's test selection takes them
-   * @throws Exception if test mode does not start
+   * @param firstRunSelection test classes, comma-separated, as Quarkus's test selection takes them
+   * @throws Exception if test mode does not start or stops during its first run
    */
-  TestRunResultsInterface startSession(
-      Path newSession, String structure, Path applicationModel, Path contextFile, String selection)
+  TestRunResultsInterface start(
+      Path session, Path applicationModel, Path contextFile, String firstRunSelection)
       throws Exception {
-    close();
     DevModeContext context;
     try (var in = new ObjectInputStream(Files.newInputStream(contextFile))) {
       context = (DevModeContext) in.readObject();
@@ -91,17 +62,15 @@ final class QuarkusTestModeRuntime implements AutoCloseable {
     // test mode bootstraps the test model as its application model.
     System.setProperty(BootstrapConstants.SERIALIZED_APP_MODEL, applicationModel.toString());
     System.setProperty(BootstrapConstants.SERIALIZED_TEST_APP_MODEL, applicationModel.toString());
-    System.setProperty(SESSION_PROPERTY, newSession.toString());
+    System.setProperty(SESSION_PROPERTY, session.toString());
     // The prefix runSpecificTestSynchronously gives a project without Gradle build files.
-    System.setProperty(SPECIFIC_SELECTION_PROPERTY, "maven:" + selection);
-    testModeFailure = null;
-    testMode = new DevModeMain(context);
-    DevModeMain starting = testMode;
+    System.setProperty(SPECIFIC_SELECTION_PROPERTY, "maven:" + firstRunSelection);
+    DevModeMain testMode = new DevModeMain(context);
     testModeThread =
         new Thread(
             () -> {
               try {
-                starting.start();
+                testMode.start();
               } catch (Throwable failure) {
                 testModeFailure = failure;
               }
@@ -110,32 +79,15 @@ final class QuarkusTestModeRuntime implements AutoCloseable {
     testModeThread.setDaemon(true);
     testModeThread.start();
     augmentationClassLoader = awaitTestSupport();
-    TestRunResultsInterface firstRun = awaitFirstTestRun();
-    invoke(testSupportClass().getMethod("stop"), testSupport());
-    session = newSession;
-    Files.writeString(runtimeDirectory.resolve(ACTIVE_STRUCTURE), structure + "\n");
-    deleteOtherSessions(newSession);
-    return firstRun;
+    return awaitFirstTestRun();
   }
 
   /**
-   * Runs Quarkus's scan, inside which the session's {@code GenerationSwitch} moves the session to
-   * its newest published generation.
-   *
-   * @throws IOException if the session did not move to its published generation
+   * Pauses continuous testing, as the test console's pause key does: test mode then runs tests only
+   * when asked to ({@link #runTests}), and is otherwise idle.
    */
-  void switchToPublishedGeneration() throws Exception {
-    requireSession();
-    Class<?> processorClass = augmentationClassLoader.loadClass(RUNTIME_UPDATES_PROCESSOR);
-    Object processor = processorClass.getField("INSTANCE").get(null);
-    invoke(processorClass.getMethod("doScan", boolean.class), processor, false);
-    Path ready = Files.readSymbolicLink(session.resolve("ready"));
-    Path current = Files.readSymbolicLink(session.resolve("current"));
-    if (!ready.equals(current)) {
-      throw new IOException(
-          "Quarkus's scan left session " + session + " at " + current + ", not " + ready
-              + "; live reload must be enabled for the test-mode runtime");
-    }
+  void pauseContinuousTesting() throws Exception {
+    invoke(testSupportClass().getMethod("stop"), testSupport());
   }
 
   /**
@@ -144,7 +96,6 @@ final class QuarkusTestModeRuntime implements AutoCloseable {
    * @param selection test classes, comma-separated, as Quarkus's test selection takes them
    */
   TestRunResultsInterface runTests(String selection) throws Exception {
-    requireSession();
     return (TestRunResultsInterface)
         invoke(
             testSupportClass().getMethod("runSpecificTestSynchronously", String.class),
@@ -152,28 +103,9 @@ final class QuarkusTestModeRuntime implements AutoCloseable {
             selection);
   }
 
-  /** Closes the running session's test mode, keeping this JVM and its Dev Services. */
-  @Override
-  public void close() throws Exception {
-    if (testMode == null) {
-      return;
-    }
-    // IsolatedTestModeMain waits for Quarkus to exit before its entry point returns.
-    if (augmentationClassLoader != null) {
-      invoke(augmentationClassLoader.loadClass("io.quarkus.runtime.Quarkus").getMethod("asyncExit"), null);
-    }
-    testModeThread.join(TimeUnit.SECONDS.toMillis(SHUTDOWN_SECONDS));
-    testMode.close();
-    Files.deleteIfExists(runtimeDirectory.resolve(ACTIVE_STRUCTURE));
-    testMode = null;
-    testModeThread = null;
-    augmentationClassLoader = null;
-    session = null;
-  }
-
   /**
-   * The results of the first run of the starting session's continuous testing, once it has
-   * completed: the run records its results before it clears its running state.
+   * The results of the first run of test mode's continuous testing, once it has completed: the run
+   * records its results before it clears its running state.
    */
   private TestRunResultsInterface awaitFirstTestRun() throws Exception {
     Class<?> testSupportClass = testSupportClass();
@@ -228,22 +160,6 @@ final class QuarkusTestModeRuntime implements AutoCloseable {
       }
       Thread.sleep(100);
     }
-  }
-
-  private void requireSession() {
-    if (session == null) {
-      throw new IllegalStateException("The test-mode runtime has no session");
-    }
-  }
-
-  /** Deletes every session but {@code keep}, all of them together. */
-  private void deleteOtherSessions(Path keep) throws IOException {
-    Path sessions = runtimeDirectory.resolve(SESSIONS);
-    List<Path> otherSessions;
-    try (Stream<Path> entries = Files.list(sessions)) {
-      otherSessions = entries.filter(entry -> !entry.equals(keep)).toList();
-    }
-    VirtualThreadFileOperations.deleteTrees(otherSessions);
   }
 
   private static Object invoke(java.lang.reflect.Method method, Object target, Object... arguments)

@@ -22,6 +22,7 @@ exports_files([
     "dev_launcher.sh.tpl",
     "test_launcher.sh.tpl",
     "test_worker_launcher.sh.tpl",
+    "test_runtime_resource_policies.yaml",
     "test_reports.sh",
     "docker_runtime.bzl",
     "docker_runtime.sh.tpl",

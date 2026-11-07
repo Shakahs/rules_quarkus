@@ -282,8 +282,7 @@ public final class DevSession {
    * augments an application for each test profile among them, before it applies the run's class
    * selection ({@code JunitTestRunner.discoverTestClasses}, {@code FacadeClassLoader}). A test
    * action runs its own classes only, so its session's test classes are the test targets that hold
-   * them. The structure stays the suite's: {@link TestRuntimeSession#structureIdentity} names the
-   * test classes once, however many test targets they come from.
+   * them.
    *
    * @param testModel the action's TEST model
    * @param testClasses the fully qualified names of the classes the action runs

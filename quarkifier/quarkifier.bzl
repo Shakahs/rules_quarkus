@@ -35,16 +35,13 @@ def quarkifier_targets(minor, maven_repo):
         name = lib_name,
         srcs = native.glob(["src/main/java/**/*.java"]) + native.glob(["src/main/java_{minor}/**/*.java".format(minor = minor)]),
         # VirtualThreadFileOperations runs its file operations in StructuredTaskScope, a preview
-        # API in Java 25: every compilation reading the class and every JVM running it enables
+        # API in Java 27: every compilation reading the class and every JVM running it enables
         # preview features.
         javacopts = ["--enable-preview"],
         resources = native.glob(["src/main/resources/**/*"]),
         visibility = ["//quarkifier:__pkg__"],
         deps = [
             ":" + version_res_name,
-            "@bazel_remote_apis//build/bazel/remote/execution/v2:remote_execution_java_proto",
-            "@bazel_worker_java//:worker_protocol_java_proto",
-            "@bazel_worker_java//src/main/java/com/google/devtools/build/lib/worker:work_request_handlers",
             # Quarkus Bootstrap
             maven_repo + "//:io_quarkus_quarkus_bootstrap_app_model",
             maven_repo + "//:io_quarkus_quarkus_bootstrap_core",
@@ -97,9 +94,6 @@ def quarkifier_targets(minor, maven_repo):
         use_testrunner = False,
         deps = [
             ":" + lib_name,
-            "@bazel_remote_apis//build/bazel/remote/execution/v2:remote_execution_java_proto",
-            "@bazel_worker_java//:worker_protocol_java_proto",
-            "@protobuf//java/core",
             maven_repo + "//:com_fasterxml_jackson_core_jackson_core",
             maven_repo + "//:com_fasterxml_jackson_core_jackson_databind",
             maven_repo + "//:io_quarkus_quarkus_bootstrap_app_model",
