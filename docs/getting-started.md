@@ -5,7 +5,7 @@ This guide walks you through building and running a Quarkus application with Baz
 ## Prerequisites
 
 - **Bazel 7+, 8+, or 9+** with Bzlmod enabled (the default)
-- **Java 17+** (JDK, not just JRE)
+- **Java 25+** (JDK, not just JRE)
 - **Docker** (optional, required for Dev Services)
 
 > **Note**: Only bzlmod is supported. WORKSPACE mode is not supported.
@@ -422,6 +422,28 @@ modification times. Training and execution must use the same JDK build and
 module options. Quarkus's `quarkus.package.jar.aot.additional-recording-args`
 property supplies additional training JVM arguments when required by the runtime.
 Ordinary `quarkus_test` targets continue to use Quarkus's in-process test bootstrap.
+
+A container image gets the same guarantee from the `quarkus_app_image_layer` output
+group: the package as a layer tar under `/deployments`, each JAR's entry carrying
+its training-time timestamp, for rules_img's `layer_from_tar`. The image then
+runs `java -XX:AOTCache=app.aot -jar quarkus-run.jar` from
+`/deployments/quarkus-app`, on the JDK build that trained the cache. The files are
+read into memory on a virtual thread each, at most 500 at once, then gathered into
+the tar in path order, so the same package writes the same tar. A payload stays in
+memory until it is written, so the action's heap must hold the package.
+
+```starlark
+filegroup(
+    name = "helloworld_aot_image_layer",
+    srcs = [":helloworld_aot"],
+    output_group = "quarkus_app_image_layer",
+)
+
+layer_from_tar(
+    name = "app_layer",
+    src = ":helloworld_aot_image_layer",
+)
+```
 
 ## quarkus_app Attributes
 

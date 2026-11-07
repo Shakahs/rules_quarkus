@@ -24,6 +24,38 @@ def _write_classpath_file(ctx, name_suffix, jars):
     ctx.actions.write(output = out, content = args)
     return out
 
+def write_jvm_package_image_layer(ctx, output_dir):
+    """Writes a JVM package as a container image layer tar, under /deployments.
+
+    Each JAR's entry carries the modification time the package's build-phase AOT cache
+    recorded (FastJarImageLayer), which Bazel's artifact transport does not keep, so the cache
+    loads where the image runs the package.
+
+    Args:
+        ctx: Rule context with the quarkifier_tool and _java_runtime attrs.
+        output_dir: The JVM package directory run_augmentation wrote.
+    Returns:
+        The declared layer tar.
+    """
+    layer = ctx.actions.declare_file(ctx.label.name + "-image-layer.tar")
+    java_runtime = ctx.attr._java_runtime[java_common.JavaRuntimeInfo]
+    args = ctx.actions.args()
+    args.add("-XX:+UseCompactObjectHeaders")
+    args.add("--enable-preview")
+    args.add("-cp", ctx.file.quarkifier_tool)
+    args.add("com.clementguillot.quarkifier.augmentation.FastJarImageLayer")
+    args.add(output_dir.path)
+    args.add(layer)
+    ctx.actions.run(
+        executable = java_runtime.java_executable_exec_path,
+        arguments = [args],
+        inputs = depset([ctx.file.quarkifier_tool, output_dir], transitive = [java_runtime.files]),
+        outputs = [layer],
+        mnemonic = "QuarkusImageLayer",
+        progress_message = "Writing the container image layer of %{label}",
+    )
+    return layer
+
 def run_augmentation(ctx, output_dir, runtime_classpath, conditional_classpath, deployment_classpath, model_artifacts, build_properties, mode = None, package_type = None, local_jars = None, model_file = None):
     """Runs the quarkifier deploy jar to augment the application.
 
@@ -77,6 +109,8 @@ def run_augmentation(ctx, output_dir, runtime_classpath, conditional_classpath, 
 
     tool_jar = ctx.file.quarkifier_tool
     jar_args = ctx.actions.args()
+    jar_args.add("-XX:+UseCompactObjectHeaders")
+    jar_args.add("--enable-preview")
     jar_args.add("-Djava.util.logging.manager=org.jboss.logmanager.LogManager")
     jar_args.add("-jar")
     jar_args.add(tool_jar)

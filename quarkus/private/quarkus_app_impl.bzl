@@ -9,7 +9,7 @@ load("@rules_java//java/common:java_common.bzl", "java_common")
 load("@rules_java//java/common:java_info.bzl", "JavaInfo")
 load("//quarkus:providers.bzl", "QuarkusAppInfo")
 load("//quarkus/private:application_model_aspect.bzl", "collect_all_model_artifacts", "quarkus_application_model_aspect")
-load("//quarkus/private:augmentation.bzl", "run_augmentation")
+load("//quarkus/private:augmentation.bzl", "run_augmentation", "write_jvm_package_image_layer")
 load("//quarkus/private:classpath_utils.bzl", "collect_deployment_classpath", "collect_local_app_jars", "collect_runtime_classpath", "collect_source_jars", "quarkus_extension_deployment_classpath_aspect")
 load("//quarkus/private:coverage_transition.bzl", "disable_coverage_transition", "single_transitioned_target")
 load("//quarkus/private:model_assembly.bzl", "assemble_application_model")
@@ -89,6 +89,9 @@ def _quarkus_app_impl(ctx):
         ),
         OutputGroupInfo(
             quarkus_app = depset([output_dir]),
+            # The package as an image layer tar under /deployments, for layer_from_tar
+            # (rules_img); built only when requested.
+            quarkus_app_image_layer = depset([write_jvm_package_image_layer(ctx, output_dir)]),
             quarkus_model = depset([model]),
         ),
         QuarkusAppInfo(
