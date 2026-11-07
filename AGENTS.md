@@ -13,7 +13,7 @@ applications. The Starlark rules invoke the Quarkus build API through the Java
 - A Bazel workspace selects one Quarkus version; mixed versions in one
   workspace are not supported.
 - Supported Bazel versions are 7, 8, and 9, with Bzlmod only.
-- Java 17 or newer is required.
+- Java 25 or newer is required.
 - The generated `@rules_quarkus` repository contains the public macros, model
   catalogs, and the deployment artifacts, downloaded from the workspace's lock.
   The version-specific Quarkifier is a target of this module, built in the

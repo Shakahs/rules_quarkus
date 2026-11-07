@@ -5,7 +5,7 @@
 - **Module**: `com_clementguillot_rules_quarkus`
 - **Quarkus versions**: 3.39.5, 3.40.1.1
 - **Version scope**: one configured Quarkus version per Bazel workspace (`3.39.5` or `3.40.1.1`)
-- **Java**: 17+
+- **Java**: 25+
 - **Bazel**: 7+, 8+, or 9+ (bzlmod only, WORKSPACE not supported)
 
 ## Key Design Decisions

@@ -12,7 +12,7 @@ The `native=True` flag on `quarkus_app` creates a `<name>_native` target that pr
 ## Prerequisites
 
 - **Bazel 7+, 8+, or 9+** with Bzlmod enabled
-- **Java 17+**
+- **Java 25+**
 - **`rules_graalvm`** with a GraalVM distribution registered (provides the `native-image` binary)
 - **C compiler** — provided automatically by Bazel's CC toolchain (Xcode on macOS, gcc on Linux)
 
