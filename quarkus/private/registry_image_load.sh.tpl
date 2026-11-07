@@ -7,7 +7,9 @@ if [ -n "${IMG_REGISTRY_AUTH_HOST:-}" ]; then
   printf '%s' "$IMG_REGISTRY_AUTH_PASSWORD" | docker login \
     --username "$IMG_REGISTRY_AUTH_USERNAME" --password-stdin "$IMG_REGISTRY_AUTH_HOST"
 fi
+echo "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ) Image pull started: $reference"
 docker pull "$reference"
+echo "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ) Image pull finished: $reference"
 tag='%{tag}'
 if [ -n '%{digest_tag_prefix}' ]; then
   manifest_digest=$(cat "$RUNFILES_DIR/%{manifest_digest}")

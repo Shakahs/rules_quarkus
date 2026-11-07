@@ -1,2 +1,11 @@
 [pull_modes.soci_v2]
 enable = true
+
+# Each test runs alone in its microVM, so the background fetcher has no other image's startup to
+# yield bandwidth to: fetch every lazily mounted layer as fast as the registry serves it, so a
+# container's files are local before it reads them. The defaults pause it for 30 s after each
+# mount and then fetch one 4 MiB span every 500 ms (about 8 MiB/s). Zero selects the default, so
+# 1 ms is the shortest of each.
+[background_fetch]
+silence_period_msec = 1
+fetch_period_msec = 1

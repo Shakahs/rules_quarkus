@@ -6,11 +6,27 @@ export PATH="${PATH}:/usr/local/sbin:/usr/sbin:/sbin"
 # rather than the first action's temporary HOME directory.
 export DOCKER_CONFIG=/root/.docker
 RUNFILES_DIR="${RUNFILES_DIR:-${TEST_SRCDIR:-${BASH_SOURCE[0]}.runfiles}}"
+SOCI_LOG=/var/log/quarkus-container-runtime/soci.log
+# UTC with milliseconds, as the Quarkus log and the snapshotter's log time their own lines.
+log_runtime_phase() {
+  echo "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ) $*"
+}
 
+log_runtime_phase "Docker runtime: checking"
 driver=$(docker info --format '{{.Driver}}' 2>/dev/null || true)
 if [ -n "$driver" ] && [ "$driver" != soci ]; then
   echo "ERROR: Expected Docker's SOCI snapshotter, found $driver" >&2
   exit 1
+fi
+# The daemons outlive the action in a recycled VM, and their logs with them: record where this
+# action's part of the snapshotter's log begins, before the action pulls any image. The Quarkus
+# test launchers publish that part as the test output soci.log (test_reports.sh).
+if [ -n "${TEST_TMPDIR:-}" ]; then
+  if [ -n "$driver" ]; then
+    stat -c %s "$SOCI_LOG" >"$TEST_TMPDIR/soci-log-offset"
+  else
+    echo 0 >"$TEST_TMPDIR/soci-log-offset"
+  fi
 fi
 if [ -z "$driver" ]; then
   # A retained executable or daemon working directory must not hold /workspace
@@ -21,9 +37,12 @@ if [ -z "$driver" ]; then
   install -D -m 0644 "$RUNFILES_DIR/%{docker_config}" /etc/docker/daemon.json
   mkdir -p /var/log/quarkus-container-runtime
   cd /
+  # Debug level logs the background fetcher's spans. Not log_fuse_operations: a line per file
+  # operation of every container took most of a 2-vCPU guest's CPU.
   setsid nohup /usr/local/bin/soci-snapshotter-grpc \
     --config /etc/soci-snapshotter-grpc/config.toml \
-    </dev/null >/var/log/quarkus-container-runtime/soci.log 2>&1 &
+    --log-level debug \
+    </dev/null >"$SOCI_LOG" 2>&1 &
   setsid nohup containerd --config /etc/containerd/config.toml \
     </dev/null >/var/log/quarkus-container-runtime/containerd.log 2>&1 &
   deadline=$((SECONDS + 60))
@@ -43,9 +62,9 @@ if [ -z "$driver" ]; then
     fi
     sleep 0.2
   done
-  echo "Docker runtime started: storage-driver=soci"
+  log_runtime_phase "Docker runtime started: storage-driver=soci"
 else
-  echo "Docker runtime reused: storage-driver=soci"
+  log_runtime_phase "Docker runtime reused: storage-driver=soci"
 fi
 
 # Use the registry credentials already supplied by the executor. SOCI's upstream
