@@ -1,5 +1,6 @@
 package com.clementguillot.quarkifier.extension;
 
+import com.clementguillot.quarkifier.file.VirtualThreadFileOperations;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -8,6 +9,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Enumeration;
 import java.util.List;
+import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
 import java.util.TreeSet;
@@ -55,21 +57,22 @@ public final class ExtensionYamlEnricher {
    * @return sorted set of "groupId:artifactId" strings
    */
   static Set<String> discoverExtensionDependencies(Path cpFile) throws IOException {
-    Set<String> deps = new TreeSet<>();
+    List<Path> jars = new ArrayList<>();
     for (String entry : Files.readAllLines(cpFile)) {
       String trimmed = entry.trim();
-      if (trimmed.isEmpty()) {
-        continue;
-      }
-      Path jar = Path.of(trimmed);
-      if (!Files.isRegularFile(jar) || !hasEntry(jar, "META-INF/quarkus-extension.properties")) {
-        continue;
-      }
-      String coords = extractPomCoordinates(jar);
-      if (coords != null) {
-        deps.add(coords);
+      if (!trimmed.isEmpty()) {
+        jars.add(Path.of(trimmed));
       }
     }
+    // Each jar is read on a virtual thread of its own; the set sorts the coordinates.
+    Set<String> deps = new TreeSet<>();
+    VirtualThreadFileOperations.scatterAndGatherEachFile(
+        jars,
+        jar ->
+            Files.isRegularFile(jar) && hasEntry(jar, "META-INF/quarkus-extension.properties")
+                ? Optional.ofNullable(extractPomCoordinates(jar))
+                : Optional.<String>empty(),
+        (jar, coords) -> coords.ifPresent(deps::add));
     return deps;
   }
 

@@ -1,5 +1,6 @@
 package com.clementguillot.quarkifier.augmentation;
 
+import com.clementguillot.quarkifier.file.VirtualThreadFileOperations;
 import com.clementguillot.quarkifier.maven.MavenCoordinateParser;
 import io.quarkus.bootstrap.model.ApplicationModel;
 import io.quarkus.maven.dependency.DependencyFlags;
@@ -11,8 +12,10 @@ import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.jar.JarFile;
 import java.util.jar.JarOutputStream;
@@ -146,22 +149,49 @@ public final class FastJarAssembler {
         s.filter(p -> p.toString().endsWith(JAR_EXTENSION)).forEach(snapshot::add);
       }
     }
-    for (Path jar : snapshot) {
-      renameOneAugmentedJar(jar, libBoot, libMain, bootArtifactIds, coordsByArtVer, presentKeys);
-    }
+    // Each jar's coordinates are read on a virtual thread of its own and its place decided in
+    // listing order; the deletes, then the renames, then run on a virtual thread each.
+    Set<Path> augmentedJars = new HashSet<>(snapshot);
+    List<Path> discardedJars = new ArrayList<>();
+    Map<Path, Path> renamedJarTargets = new LinkedHashMap<>();
+    VirtualThreadFileOperations.scatterAndGatherEachFile(
+        snapshot,
+        MavenCoordinateParser::parse,
+        (jar, coords) -> {
+          Optional<Path> target =
+              placeAugmentedJar(
+                  coords, libBoot, libMain, bootArtifactIds, coordsByArtVer, presentKeys);
+          if (target.isEmpty()) {
+            discardedJars.add(jar);
+          } else if (!jar.equals(target.get())) {
+            if (augmentedJars.contains(target.get())) {
+              throw new IOException(
+                  "Augmented jar " + jar + " would replace augmented jar " + target.get());
+            }
+            renamedJarTargets.put(jar, target.get());
+          }
+        });
+    VirtualThreadFileOperations.applyToEachFile(discardedJars, FastJarAssembler::deleteQuietly);
+    VirtualThreadFileOperations.applyToEachFile(
+        Map.copyOf(renamedJarTargets).entrySet(),
+        renamedJar -> {
+          makeWritableIfExists(renamedJar.getKey());
+          Files.move(
+              renamedJar.getKey(), renamedJar.getValue(), StandardCopyOption.REPLACE_EXISTING);
+        });
   }
 
-  /** Renames (or deletes) a single augmented jar to its Maven-convention location. */
-  private static void renameOneAugmentedJar(
-      Path jar,
+  /**
+   * The Maven-convention location of an augmented jar of coordinates {@code coords}, or empty for
+   * a jar to delete: an excluded artifact, or one whose artifact another jar already holds.
+   */
+  private static Optional<Path> placeAugmentedJar(
+      MavenCoordinateParser.Coordinates coords,
       Path libBoot,
       Path libMain,
       Set<String> bootArtifactIds,
       Map<String, MavenCoordinateParser.Coordinates> coordsByArtVer,
-      Set<String> presentKeys)
-      throws IOException {
-
-    var coords = MavenCoordinateParser.parse(jar);
+      Set<String> presentKeys) {
     var fullCoords =
         coordsByArtVer.getOrDefault(coords.artifactId() + ":" + coords.version(), coords);
     String dedupeKey =
@@ -169,8 +199,7 @@ public final class FastJarAssembler {
 
     if (EXCLUDED_ARTIFACT_IDS.contains(fullCoords.artifactId())
         || presentKeys.contains(dedupeKey)) {
-      deleteQuietly(jar);
-      return;
+      return Optional.empty();
     }
     presentKeys.add(dedupeKey);
 
@@ -182,12 +211,7 @@ public final class FastJarAssembler {
             + fullCoords.version()
             + JAR_EXTENSION;
     Path targetDir = bootArtifactIds.contains(fullCoords.artifactId()) ? libBoot : libMain;
-    Path targetPath = targetDir.resolve(mavenName);
-
-    if (!jar.equals(targetPath)) {
-      makeWritableIfExists(jar);
-      Files.move(jar, targetPath, StandardCopyOption.REPLACE_EXISTING);
-    }
+    return Optional.of(targetDir.resolve(mavenName));
   }
 
   /**
@@ -202,20 +226,29 @@ public final class FastJarAssembler {
       Set<String> presentKeys)
       throws IOException {
 
-    for (Path jar : runtimeJars) {
-      var coords = MavenCoordinateParser.parse(jar);
-      String dedupeKey = coords.groupId() + ":" + coords.artifactId() + ":" + coords.version();
-
-      if (presentKeys.contains(dedupeKey) || EXCLUDED_ARTIFACT_IDS.contains(coords.artifactId())) {
-        continue;
-      }
-      presentKeys.add(dedupeKey);
-
-      String mavenName =
-          coords.groupId() + "." + coords.artifactId() + "-" + coords.version() + JAR_EXTENSION;
-      Path targetDir = bootArtifactIds.contains(coords.artifactId()) ? libBoot : libMain;
-      Files.copy(jar, targetDir.resolve(mavenName), StandardCopyOption.REPLACE_EXISTING);
-    }
+    // Each jar's coordinates are read on a virtual thread of its own and a missing jar's place
+    // decided in classpath order; the copies then run on a virtual thread each.
+    Map<Path, Path> missingJarTargets = new LinkedHashMap<>();
+    VirtualThreadFileOperations.scatterAndGatherEachFile(
+        runtimeJars,
+        MavenCoordinateParser::parse,
+        (jar, coords) -> {
+          String dedupeKey = coords.groupId() + ":" + coords.artifactId() + ":" + coords.version();
+          if (presentKeys.contains(dedupeKey)
+              || EXCLUDED_ARTIFACT_IDS.contains(coords.artifactId())) {
+            return;
+          }
+          presentKeys.add(dedupeKey);
+          String mavenName =
+              coords.groupId() + "." + coords.artifactId() + "-" + coords.version() + JAR_EXTENSION;
+          Path targetDir = bootArtifactIds.contains(coords.artifactId()) ? libBoot : libMain;
+          missingJarTargets.put(jar, targetDir.resolve(mavenName));
+        });
+    VirtualThreadFileOperations.applyToEachFile(
+        Map.copyOf(missingJarTargets).entrySet(),
+        missingJar ->
+            Files.copy(
+                missingJar.getKey(), missingJar.getValue(), StandardCopyOption.REPLACE_EXISTING));
   }
 
   /**
@@ -231,26 +264,31 @@ public final class FastJarAssembler {
     Files.createDirectories(appDir);
 
     Path resourcesJar = appDir.resolve("resources.jar");
+    // The resources are read concurrently and written to the jar in their given order.
     try (var jos = new JarOutputStream(Files.newOutputStream(resourcesJar))) {
       Set<String> addedEntries = new HashSet<>();
-      for (Path resource : resources) {
-        if (!Files.isRegularFile(resource)) {
-          continue;
-        }
-        String entryName = resource.getFileName().toString();
-        if (addedEntries.contains(entryName)) {
-          LOGGER.warnf(
-              "Duplicate resource file name '%s' (%s); keeping the first occurrence —"
-                  + " resource paths are flattened to their file name.",
-              entryName, resource);
-          continue;
-        }
-        addedEntries.add(entryName);
-
-        jos.putNextEntry(new ZipEntry(entryName));
-        jos.write(Files.readAllBytes(resource));
-        jos.closeEntry();
-      }
+      VirtualThreadFileOperations.scatterAndGatherEachFile(
+          resources,
+          resource ->
+              Files.isRegularFile(resource)
+                  ? Optional.of(Files.readAllBytes(resource))
+                  : Optional.<byte[]>empty(),
+          (resource, content) -> {
+            if (content.isEmpty()) {
+              return;
+            }
+            String entryName = resource.getFileName().toString();
+            if (!addedEntries.add(entryName)) {
+              LOGGER.warnf(
+                  "Duplicate resource file name '%s' (%s); keeping the first occurrence —"
+                      + " resource paths are flattened to their file name.",
+                  entryName, resource);
+              return;
+            }
+            jos.putNextEntry(new ZipEntry(entryName));
+            jos.write(content.get());
+            jos.closeEntry();
+          });
     }
   }
 

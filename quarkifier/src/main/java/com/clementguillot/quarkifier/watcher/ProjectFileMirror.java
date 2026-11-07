@@ -1,22 +1,25 @@
 package com.clementguillot.quarkifier.watcher;
 
+import com.clementguillot.quarkifier.file.VirtualThreadFileOperations;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
-import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * Mirrors built outputs into the project directories the dev application reads them from.
@@ -56,7 +59,7 @@ public final class ProjectFileMirror {
   private final Map<Path, List<Path>> outputsByDirectory;
 
   /** Output file to its modification time and size when it was last mirrored. */
-  private final Map<Path, Stamp> mirrored = new HashMap<>();
+  private final Map<Path, Stamp> mirrored = new ConcurrentHashMap<>();
 
   private record Stamp(FileTime modified, long size) {}
 
@@ -108,27 +111,30 @@ public final class ProjectFileMirror {
   }
 
   private int mirrorInto(Path directory, List<Path> outputs) throws IOException {
-    Map<Path, Path> wanted = new TreeMap<>();
+    Map<Path, Path> collected = new TreeMap<>();
     for (Path output : outputs) {
-      collectFiles(output, wanted);
+      collectFiles(output, collected);
     }
+    // The virtual threads read the wanted files from an immutable copy.
+    Map<Path, Path> wanted = Map.copyOf(collected);
     Files.createDirectories(directory);
 
+    // Each phase runs every file's operation on a virtual thread of its own, and finishes before
+    // the next begins.
+    List<Path> existing = new ArrayList<>();
     List<Path> created = new ArrayList<>();
-    int changes = 0;
-    for (Map.Entry<Path, Path> file : wanted.entrySet()) {
-      Path target = directory.resolve(file.getKey());
-      if (Files.exists(target)) {
-        changes += writeIfChanged(file.getValue(), target) ? 1 : 0;
-      } else {
-        created.add(file.getKey());
-      }
-    }
-    for (Path relative : created) {
-      writeIfChanged(wanted.get(relative), directory.resolve(relative));
-      changes++;
-    }
-    return changes + deleteExtraneous(directory, wanted);
+    VirtualThreadFileOperations.scatterAndGatherEachFile(
+        List.copyOf(collected.keySet()),
+        relative -> Files.exists(directory.resolve(relative)),
+        (relative, exists) -> (exists ? existing : created).add(relative));
+    int[] changes = {0};
+    VirtualThreadFileOperations.scatterAndGatherEachFile(
+        existing,
+        relative -> writeIfChanged(wanted.get(relative), directory.resolve(relative)),
+        (relative, written) -> changes[0] += written ? 1 : 0);
+    VirtualThreadFileOperations.applyToEachFile(
+        created, relative -> writeIfChanged(wanted.get(relative), directory.resolve(relative)));
+    return changes[0] + created.size() + deleteExtraneous(directory, wanted);
   }
 
   /** Adds the regular files of {@code output} to {@code wanted}, keyed by destination path. */
@@ -140,15 +146,9 @@ public final class ProjectFileMirror {
       wanted.put(output.getFileName(), output);
       return;
     }
-    Files.walkFileTree(
-        output,
-        new SimpleFileVisitor<>() {
-          @Override
-          public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
-            wanted.put(output.relativize(file), file);
-            return FileVisitResult.CONTINUE;
-          }
-        });
+    for (Path file : VirtualThreadFileOperations.listTree(output, false).files()) {
+      wanted.put(output.relativize(file), file);
+    }
   }
 
   /**
@@ -195,37 +195,37 @@ public final class ProjectFileMirror {
   }
 
   /** Deletes what {@code directory} holds beyond {@code wanted}, then its emptied directories. */
-  private int deleteExtraneous(Path directory, Map<Path, Path> wanted) throws IOException {
-    int[] deleted = {0};
-    Files.walkFileTree(
-        directory,
-        new SimpleFileVisitor<>() {
-          @Override
-          public FileVisitResult visitFile(Path file, BasicFileAttributes attrs)
-              throws IOException {
-            if (!wanted.containsKey(directory.relativize(file))) {
-              Files.delete(file);
-              deleted[0]++;
-            }
-            return FileVisitResult.CONTINUE;
-          }
-
-          @Override
-          public FileVisitResult postVisitDirectory(Path dir, IOException failure)
-              throws IOException {
-            if (failure != null) {
-              throw failure;
-            }
-            if (!dir.equals(directory)) {
-              try (var entries = Files.list(dir)) {
-                if (entries.findAny().isEmpty()) {
-                  Files.delete(dir);
-                }
-              }
-            }
-            return FileVisitResult.CONTINUE;
-          }
-        });
-    return deleted[0];
+  private static int deleteExtraneous(Path directory, Map<Path, Path> wanted)
+      throws IOException {
+    VirtualThreadFileOperations.TreeListing tree =
+        VirtualThreadFileOperations.listTree(directory, false);
+    List<Path> extraneousFiles =
+        tree.files().stream().filter(file -> !wanted.containsKey(directory.relativize(file))).toList();
+    // A directory is emptied when no kept file is below it.
+    Set<Path> holdingKeptFiles = new HashSet<>();
+    for (Path file : tree.files()) {
+      if (wanted.containsKey(directory.relativize(file))) {
+        // A directory recorded before has its own parents recorded with it.
+        Path parent = file.getParent();
+        while (parent != null && !parent.equals(directory) && holdingKeptFiles.add(parent)) {
+          parent = parent.getParent();
+        }
+      }
+    }
+    Set<Path> emptiedDirectories =
+        tree.directories().stream()
+            .filter(dir -> !dir.equals(directory) && !holdingKeptFiles.contains(dir))
+            .collect(Collectors.toUnmodifiableSet());
+    // The emptied trees and the extraneous files outside them are deleted together, every entry
+    // on a virtual thread of its own.
+    List<Path> deletedRoots =
+        Stream.concat(
+                extraneousFiles.stream()
+                    .filter(file -> !emptiedDirectories.contains(file.getParent())),
+                emptiedDirectories.stream()
+                    .filter(dir -> !emptiedDirectories.contains(dir.getParent())))
+            .toList();
+    VirtualThreadFileOperations.deleteTrees(deletedRoots);
+    return extraneousFiles.size();
   }
 }

@@ -1,5 +1,6 @@
 package com.clementguillot.quarkifier.extension;
 
+import com.clementguillot.quarkifier.file.VirtualThreadFileOperations;
 import com.clementguillot.quarkifier.model.transport.BazelArtifactCoordinates;
 import java.io.IOException;
 import java.io.InputStream;
@@ -8,6 +9,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
 import java.util.Properties;
 import java.util.jar.JarFile;
 import java.util.zip.ZipEntry;
@@ -41,12 +43,10 @@ public final class ExtensionScanner {
    */
   public static List<ExtensionInfo> scan(List<Path> classpathJars) throws IOException {
     List<ExtensionInfo> extensions = new ArrayList<>();
-    for (Path jar : classpathJars) {
-      ExtensionInfo info = scanJar(jar);
-      if (info != null) {
-        extensions.add(info);
-      }
-    }
+    VirtualThreadFileOperations.scatterAndGatherEachFile(
+        classpathJars,
+        jar -> Optional.ofNullable(scanJar(jar)),
+        (jar, info) -> info.ifPresent(extensions::add));
     return Collections.unmodifiableList(extensions);
   }
 
@@ -57,12 +57,10 @@ public final class ExtensionScanner {
   public static List<ExtensionInfo> scanArtifacts(List<ArtifactInput> artifacts)
       throws IOException {
     List<ExtensionInfo> extensions = new ArrayList<>();
-    for (ArtifactInput artifact : artifacts) {
-      ExtensionInfo info = scanJar(artifact.path(), artifact.coordinate());
-      if (info != null) {
-        extensions.add(info);
-      }
-    }
+    VirtualThreadFileOperations.scatterAndGatherEachFile(
+        artifacts,
+        artifact -> Optional.ofNullable(scanJar(artifact.path(), artifact.coordinate())),
+        (artifact, info) -> info.ifPresent(extensions::add));
     return Collections.unmodifiableList(extensions);
   }
 

@@ -206,6 +206,8 @@ _q() {
 
 _JAVA_ARGFILE=$(mktemp "${OUTPUT_DIR}/quarkus_dev_args_XXXXXX")
 {
+  echo "-XX:+UseCompactObjectHeaders"
+  echo "--enable-preview"
   echo "-Djava.util.logging.manager=org.jboss.logmanager.LogManager"
   _q "-jar"
   _q "$TOOL_JAR"

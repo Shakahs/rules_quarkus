@@ -2,6 +2,7 @@ package com.clementguillot.quarkifier.codegen;
 
 import com.clementguillot.quarkifier.BuildProperties;
 import com.clementguillot.quarkifier.CodeGenerationException;
+import com.clementguillot.quarkifier.file.VirtualThreadFileOperations;
 import com.clementguillot.quarkifier.model.ExplicitApplicationModelBuilder;
 import com.clementguillot.quarkifier.model.transport.BazelApplicationModel;
 import com.clementguillot.quarkifier.model.transport.BazelApplicationModelReader;
@@ -17,7 +18,6 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Properties;
@@ -126,13 +126,11 @@ public final class CodeGenerationExecutor {
   }
 
   private static void deleteRecursively(Path root) {
-    if (root == null || !Files.exists(root)) {
+    if (root == null) {
       return;
     }
-    try (var paths = Files.walk(root)) {
-      for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) {
-        Files.deleteIfExists(path);
-      }
+    try {
+      VirtualThreadFileOperations.deleteTree(root);
     } catch (IOException e) {
       // Scratch cleanup is best-effort: the directory lives under the action's
       // temp dir, which Bazel discards anyway.

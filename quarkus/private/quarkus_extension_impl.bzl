@@ -84,6 +84,7 @@ def _enrich_extension_yaml(ctx, runtime_jar):
     java_runtime = ctx.attr._java_runtime[java_common.JavaRuntimeInfo]
 
     args = ctx.actions.args()
+    args.add("--enable-preview")
     args.add("-jar")
     args.add(tool_jar)
     args.add("enrich-extension")

@@ -231,6 +231,7 @@ def _quarkus_codegen_impl(ctx):
     source_jar = ctx.actions.declare_file(ctx.label.name + ".srcjar")
 
     args = ctx.actions.args()
+    args.add("--enable-preview")
     args.add("-jar")
     args.add(ctx.file.quarkifier_tool)
     args.add("codegen")

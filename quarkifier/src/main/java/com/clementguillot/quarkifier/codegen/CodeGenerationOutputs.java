@@ -1,10 +1,9 @@
 package com.clementguillot.quarkifier.codegen;
 
 import com.clementguillot.quarkifier.CodeGenerationException;
-import java.io.BufferedInputStream;
+import com.clementguillot.quarkifier.file.VirtualThreadFileOperations;
 import java.io.BufferedOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
@@ -27,20 +26,15 @@ final class CodeGenerationOutputs {
     List<Path> javaSources = new ArrayList<>();
     List<Path> auxiliaryFiles = new ArrayList<>();
     List<Path> unsupportedSources = new ArrayList<>();
-    try (var paths = Files.walk(generatedSourcesDir)) {
-      paths
-          .filter(Files::isRegularFile)
-          .forEach(
-              path -> {
-                String name = path.getFileName().toString();
-                if (name.endsWith(".java")) {
-                  javaSources.add(path);
-                } else if (name.endsWith(".kt") || name.endsWith(".scala")) {
-                  unsupportedSources.add(path);
-                } else {
-                  auxiliaryFiles.add(path);
-                }
-              });
+    for (Path path : VirtualThreadFileOperations.listTree(generatedSourcesDir, true).files()) {
+      String name = path.getFileName().toString();
+      if (name.endsWith(".java")) {
+        javaSources.add(path);
+      } else if (name.endsWith(".kt") || name.endsWith(".scala")) {
+        unsupportedSources.add(path);
+      } else {
+        auxiliaryFiles.add(path);
+      }
     }
     if (!unsupportedSources.isEmpty()) {
       throw new CodeGenerationException(
@@ -51,44 +45,56 @@ final class CodeGenerationOutputs {
     javaSources.sort(relativeOrder);
     auxiliaryFiles.sort(relativeOrder);
 
+    // The sources are read concurrently and written to the jar in their sorted order.
     try (JarOutputStream jar =
         new JarOutputStream(new BufferedOutputStream(Files.newOutputStream(sourceJar)))) {
-      for (Path source : javaSources) {
-        String entryName = generatedSourcesDir.relativize(source).toString().replace('\\', '/');
-        JarEntry entry = new JarEntry(entryName);
-        entry.setTime(DETERMINISTIC_ZIP_TIME);
-        jar.putNextEntry(entry);
-        try (InputStream input = new BufferedInputStream(Files.newInputStream(source))) {
-          input.transferTo(jar);
-        }
-        jar.closeEntry();
-      }
+      VirtualThreadFileOperations.scatterAndGatherEachFile(
+          javaSources,
+          Files::readAllBytes,
+          (source, content) -> {
+            String entryName = generatedSourcesDir.relativize(source).toString().replace('\\', '/');
+            JarEntry entry = new JarEntry(entryName);
+            entry.setTime(DETERMINISTIC_ZIP_TIME);
+            jar.putNextEntry(entry);
+            jar.write(content);
+            jar.closeEntry();
+          });
     }
 
-    for (Path auxiliary : auxiliaryFiles) {
-      Path relative = generatedSourcesDir.relativize(auxiliary);
-      Path destination = auxiliaryOutputDir.resolve(relative);
-      Files.createDirectories(destination.getParent());
-      Files.copy(auxiliary, destination);
-    }
+    copyFiles(generatedSourcesDir, auxiliaryFiles, auxiliaryOutputDir);
   }
 
   static void copyStableWorkOutputs(Path workDir, Path workOutputDir) throws IOException {
     Files.createDirectories(workOutputDir);
-    try (var paths = Files.walk(workDir)) {
-      for (Path source :
-          paths
-              .filter(path -> Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
-              // Providers commonly stage native tools and randomized wrapper
-              // scripts in workDir. They are transient implementation details,
-              // unlike descriptor sets and other stable non-executable products.
-              .filter(path -> !Files.isExecutable(path))
-              .sorted(Comparator.comparing(path -> workDir.relativize(path).toString()))
-              .toList()) {
-        Path destination = workOutputDir.resolve(workDir.relativize(source));
-        Files.createDirectories(destination.getParent());
-        Files.copy(source, destination, StandardCopyOption.REPLACE_EXISTING);
-      }
-    }
+    // Providers commonly stage native tools and randomized wrapper scripts in workDir. They are
+    // transient implementation details, unlike descriptor sets and other stable non-executable
+    // products: each file is checked on a virtual thread of its own.
+    List<Path> stableOutputs = new ArrayList<>();
+    VirtualThreadFileOperations.scatterAndGatherEachFile(
+        VirtualThreadFileOperations.listTree(workDir, false).files(),
+        path -> Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) && !Files.isExecutable(path),
+        (path, stable) -> {
+          if (stable) {
+            stableOutputs.add(path);
+          }
+        });
+    stableOutputs.sort(Comparator.comparing(path -> workDir.relativize(path).toString()));
+    copyFiles(workDir, stableOutputs, workOutputDir);
+  }
+
+  /**
+   * Copies each of {@code files}, under {@code sourceDir}, to the same relative path under {@code
+   * targetDir}, replacing what is there: each file on a virtual thread of its own, which first
+   * creates the file's directory.
+   */
+  private static void copyFiles(Path sourceDir, List<Path> files, Path targetDir)
+      throws IOException {
+    VirtualThreadFileOperations.applyToEachFile(
+        files,
+        file -> {
+          Path target = targetDir.resolve(sourceDir.relativize(file));
+          Files.createDirectories(target.getParent());
+          Files.copy(file, target, StandardCopyOption.REPLACE_EXISTING);
+        });
   }
 }

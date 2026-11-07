@@ -9,6 +9,7 @@ import com.clementguillot.quarkifier.QuarkifierVersionProvider;
 import com.clementguillot.quarkifier.dev.AppModelSerializerImpl;
 import com.clementguillot.quarkifier.dev.AppModelSerializerStrategy;
 import com.clementguillot.quarkifier.dev.DevModeLauncher;
+import com.clementguillot.quarkifier.file.VirtualThreadFileOperations;
 import com.clementguillot.quarkifier.model.ExplicitApplicationModelBuilder;
 import com.clementguillot.quarkifier.model.transport.BazelApplicationModel;
 import com.clementguillot.quarkifier.model.transport.BazelApplicationModelReader;
@@ -32,6 +33,9 @@ import java.util.Properties;
  * <p>For DEV mode, delegates entirely to {@link DevModeLauncher}.
  */
 public final class AugmentationExecutor {
+
+  /** The output directory's directory {@link #createAugmentationStagingDirectory} builds in. */
+  private static final String AUGMENTATION_STAGING_DIRECTORY = ".augmentation";
 
   private AugmentationExecutor() {}
 
@@ -71,14 +75,15 @@ public final class AugmentationExecutor {
           writeTestApplicationRoots(outputDir, appModel);
         }
         case NATIVE -> {
-          Path stagingDir = createAugmentationStagingDirectory();
+          Path stagingDir = createAugmentationStagingDirectory(outputDir);
           Path stagingTarget = stagingDir.resolve("target");
           runAugmentation(config, appModel, stagingTarget);
           Path nativeSources = NativeSourcesAssembler.assemble(stagingTarget, effectiveRuntimeJars);
-          copyTree(nativeSources, outputDir.resolve("native-sources"));
+          Files.move(nativeSources, outputDir.resolve("native-sources"));
+          VirtualThreadFileOperations.deleteTree(stagingDir);
         }
         case NORMAL -> {
-          Path stagingDir = createAugmentationStagingDirectory();
+          Path stagingDir = createAugmentationStagingDirectory(outputDir);
           Path stagingTarget = stagingDir.resolve("target");
           runAugmentation(config, appModel, stagingTarget);
           if (config.packageType() == JarPackageType.FAST_JAR) {
@@ -91,6 +96,7 @@ public final class AugmentationExecutor {
           }
           config.packageType().validateOutput(stagingTarget);
           publishJvmPackage(stagingTarget, outputDir, config.packageType());
+          VirtualThreadFileOperations.deleteTree(stagingDir);
         }
         default -> throw new AugmentationException("Unhandled mode: " + config.mode());
       }
@@ -101,8 +107,14 @@ public final class AugmentationExecutor {
     }
   }
 
-  private static Path createAugmentationStagingDirectory() throws java.io.IOException {
-    Path stagingDir = Files.createTempDirectory("quarkifier-project-");
+  /**
+   * The Quarkus project augmentation builds in: a directory of the output directory, so that the
+   * package it builds is published by renaming it into place rather than by copying it. It is
+   * deleted once the package is published, and so is everything else Quarkus wrote below it.
+   */
+  private static Path createAugmentationStagingDirectory(Path outputDir)
+      throws java.io.IOException {
+    Path stagingDir = outputDir.resolve(AUGMENTATION_STAGING_DIRECTORY);
     Files.createDirectories(stagingDir.resolve("src/main"));
     Files.createDirectories(stagingDir.resolve("target"));
     return stagingDir;
@@ -114,46 +126,31 @@ public final class AugmentationExecutor {
       AotCachePackage.recordJarTimestamps(stagingTarget.resolve("quarkus-app"));
     }
     switch (packageType) {
-      case FAST_JAR, MUTABLE_JAR, AOT_JAR -> copyTree(
+      case FAST_JAR, MUTABLE_JAR, AOT_JAR -> movePackagePart(
           stagingTarget.resolve("quarkus-app"), outputDir.resolve("quarkus-app"));
-      case UBER_JAR -> copyFile(
+      case UBER_JAR -> movePackagePart(
           stagingTarget.resolve("quarkus-run.jar"), outputDir.resolve("quarkus-run.jar"));
       case LEGACY_JAR -> {
-        copyFile(stagingTarget.resolve("quarkus-run.jar"), outputDir.resolve("quarkus-run.jar"));
+        movePackagePart(
+            stagingTarget.resolve("quarkus-run.jar"), outputDir.resolve("quarkus-run.jar"));
         Path legacyLib = stagingTarget.resolve("lib");
         if (Files.isDirectory(legacyLib)) {
-          copyTree(legacyLib, outputDir.resolve("lib"));
+          movePackagePart(legacyLib, outputDir.resolve("lib"));
         }
       }
     }
     Path artifactProperties = stagingTarget.resolve("quarkus-artifact.properties");
     if (Files.isRegularFile(artifactProperties)) {
-      copyFile(artifactProperties, outputDir.resolve(artifactProperties.getFileName()));
+      movePackagePart(artifactProperties, outputDir.resolve(artifactProperties.getFileName()));
     }
   }
 
-  private static void copyTree(Path source, Path target) throws java.io.IOException {
-    if (!Files.isDirectory(source)) {
-      throw new java.io.IOException("Expected package directory does not exist: " + source);
+  /** Renames one file or directory of the staged package into the output directory. */
+  private static void movePackagePart(Path staged, Path published) throws java.io.IOException {
+    if (!Files.exists(staged)) {
+      throw new java.io.IOException("Expected package output does not exist: " + staged);
     }
-    try (var paths = Files.walk(source)) {
-      for (Path path : paths.sorted().toList()) {
-        Path destination = target.resolve(source.relativize(path).toString());
-        if (Files.isDirectory(path)) {
-          Files.createDirectories(destination);
-        } else {
-          copyFile(path, destination);
-        }
-      }
-    }
-  }
-
-  private static void copyFile(Path source, Path target) throws java.io.IOException {
-    Path parent = target.getParent();
-    if (parent != null) {
-      Files.createDirectories(parent);
-    }
-    Files.copy(source, target, StandardCopyOption.REPLACE_EXISTING);
+    Files.move(staged, published, StandardCopyOption.ATOMIC_MOVE);
   }
 
   private static BazelApplicationModel readModel(QuarkifierConfig config) throws Exception {
@@ -177,7 +174,8 @@ public final class AugmentationExecutor {
     return testModel;
   }
 
-  static void validateModelCompatibility(AugmentationMode mode, BazelApplicationModel explicitModel)
+  public static void validateModelCompatibility(
+      AugmentationMode mode, BazelApplicationModel explicitModel)
       throws AugmentationException {
     if (!mode.name().equals(explicitModel.mode().name())) {
       throw new AugmentationException(
@@ -203,13 +201,8 @@ public final class AugmentationExecutor {
   /** Writes the serialized test ApplicationModel to {@code <output-dir>/test-app-model.dat}. */
   private static void serializeTestModel(Path outputDir, ApplicationModel appModel)
       throws Exception {
-    Path modelFile = outputDir.resolve("test-app-model.dat");
     AppModelSerializerStrategy serializer = new AppModelSerializerImpl();
-    Path serializedModel = serializer.serialize(appModel);
-    if (!serializedModel.equals(modelFile)) {
-      Files.copy(serializedModel, modelFile, StandardCopyOption.REPLACE_EXISTING);
-      Files.deleteIfExists(serializedModel);
-    }
+    serializer.serialize(appModel, outputDir.resolve("test-app-model.dat"));
   }
 
   /**
