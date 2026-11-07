@@ -238,8 +238,12 @@ the CPU they used in `598d445a`.
 The snapshotter's background fetcher (`soci-snapshotter.toml`) fetches mounted
 layers without its default 30 s pause after each mount or its default rate of
 one 4 MiB span per 500 ms: a test runs alone in its VM, and a container's files
-are local before it reads them only if the fetcher outpaces its startup. The
-setting takes effect when the snapshotter starts, on a VM without a snapshot.
+are local before it reads them only if the fetcher outpaces its startup. An
+image published without a SOCI index is pulled whole by the snapshotter's
+parallel-pull fallback (`experimental_parallel_pull_as_fallback`): concurrent
+ranged GETs and parallel unpacking, rather than containerd's sequential pull.
+These settings take effect when the snapshotter starts, on a VM without a
+snapshot.
 
 The container runtime, each registry image pull and the launcher time their
 phases in the action's log, in UTC with milliseconds as the Quarkus log does:

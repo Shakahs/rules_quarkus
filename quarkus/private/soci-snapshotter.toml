@@ -1,6 +1,20 @@
 [pull_modes.soci_v2]
 enable = true
 
+# An image published without a SOCI index (SQL Server's, which reads about 1 GB of program
+# archives in full before it starts) is pulled whole by the snapshotter's parallel ranged GETs
+# and unpacked in parallel, instead of by containerd one layer at a time; indexed images are still
+# loaded lazily. The fallback needs the containerd content store or discarded layer blobs, and the
+# unpacked snapshots are all a container reads. Chunk size and concurrency are upstream's
+# recommendation for ECR (docs/parallel-mode.md).
+[pull_modes.parallel_pull_unpack]
+enable = false
+experimental_parallel_pull_as_fallback = true
+discard_unpacked_layers = true
+max_concurrent_downloads_per_image = 10
+concurrent_download_chunk_size = "16mb"
+max_concurrent_unpacks_per_image = 10
+
 # Each test runs alone in its microVM, so the background fetcher has no other image's startup to
 # yield bandwidth to: fetch every lazily mounted layer as fast as the registry serves it, so a
 # container's files are local before it reads them. The defaults pause it for 30 s after each
