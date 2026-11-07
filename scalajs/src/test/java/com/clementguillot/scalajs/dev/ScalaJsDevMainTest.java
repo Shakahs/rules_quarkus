@@ -29,7 +29,7 @@ import org.junit.jupiter.api.io.TempDir;
  */
 class ScalaJsDevMainTest {
 
-  private static final String SCALA_VERSION = "3.9.0";
+  private static final String SCALA_VERSION = "3.10.0";
   private static final String GREETING_V1 = "Hello, world";
   private static final String GREETING_V2 = "Hello again, world";
 

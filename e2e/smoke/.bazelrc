@@ -1,7 +1,7 @@
-common --java_language_version=25
-common --tool_java_language_version=25
-common --java_runtime_version=remotejdk_25
-common --tool_java_runtime_version=remotejdk_25
+common --java_language_version=27
+common --tool_java_language_version=27
+common --java_runtime_version=zulu_crac_27
+common --tool_java_runtime_version=zulu_crac_27
 
 # Unset ANDROID_HOME to prevent rules_android from trying to configure an
 # Android SDK repository. This workspace does not use Android, but rules_android

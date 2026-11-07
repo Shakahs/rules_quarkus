@@ -47,7 +47,7 @@ The compiler, bridge, zinc and linker a `scala_js_dev_module` is built with. Reg
     attrs = {
         "scala_version": attr.string(
             mandatory = True,
-            doc = "The compiler's version, e.g. \"3.9.0\".",
+            doc = "The compiler's version, e.g. \"3.10.0\".",
         ),
         "bridge": attr.label(
             mandatory = True,

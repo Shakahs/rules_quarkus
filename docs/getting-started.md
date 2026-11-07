@@ -5,7 +5,7 @@ This guide walks you through building and running a Quarkus application with Baz
 ## Prerequisites
 
 - **Bazel 7+, 8+, or 9+** with Bzlmod enabled (the default)
-- **Java 25+** (JDK, not just JRE)
+- **Java 27+** (JDK, not just JRE); Quarkus tests need a CRaC JDK such as Azul Zulu CRaC
 - **Docker** (optional, required for Dev Services)
 
 > **Note**: Only bzlmod is supported. WORKSPACE mode is not supported.
