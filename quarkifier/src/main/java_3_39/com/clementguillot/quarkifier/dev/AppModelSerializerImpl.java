@@ -14,7 +14,7 @@ import java.nio.file.Path;
 public final class AppModelSerializerImpl implements AppModelSerializerStrategy {
 
   @Override
-  public Path serialize(ApplicationModel appModel) throws IOException {
-    return ApplicationModelSerializer.serialize(appModel, false);
+  public void serialize(ApplicationModel appModel, Path output) throws IOException {
+    ApplicationModelSerializer.serialize(appModel, output);
   }
 }

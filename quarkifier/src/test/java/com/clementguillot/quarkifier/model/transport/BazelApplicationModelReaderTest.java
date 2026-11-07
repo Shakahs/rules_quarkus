@@ -106,7 +106,31 @@ class BazelApplicationModelReaderTest {
         assertThrows(
             BazelApplicationModelException.class, () -> BazelApplicationModelReader.read(document));
 
-    assertTrue(exception.getMessage().contains("unknown field 'unexpected'"));
+    assertTrue(exception.getMessage().contains("Unrecognized field \"unexpected\""));
+  }
+
+  @Test
+  void rejectsANumberWhereTheModelRequiresAString() {
+    String document =
+        validDocument().replace("\"quarkusVersion\":\"3.33.2\"", "\"quarkusVersion\":3.332");
+
+    BazelApplicationModelException exception =
+        assertThrows(
+            BazelApplicationModelException.class, () -> BazelApplicationModelReader.read(document));
+
+    assertTrue(exception.getMessage().contains("Cannot coerce"), exception.getMessage());
+  }
+
+  @Test
+  void rejectsNullForAFieldThatIsNotNullable() {
+    String document =
+        validDocument().replace("\"quarkusVersion\":\"3.33.2\"", "\"quarkusVersion\":null");
+
+    BazelApplicationModelException exception =
+        assertThrows(
+            BazelApplicationModelException.class, () -> BazelApplicationModelReader.read(document));
+
+    assertTrue(exception.getMessage().contains("Invalid `null` value"), exception.getMessage());
   }
 
   @Test
@@ -122,7 +146,7 @@ class BazelApplicationModelReaderTest {
         assertThrows(
             BazelApplicationModelException.class, () -> BazelApplicationModelReader.read(document));
 
-    assertTrue(exception.getMessage().contains("duplicate object member 'schemaVersion'"));
+    assertTrue(exception.getMessage().contains("Duplicate field 'schemaVersion'"));
   }
 
   @Test
@@ -132,7 +156,7 @@ class BazelApplicationModelReaderTest {
             BazelApplicationModelException.class,
             () -> BazelApplicationModelReader.read(validDocument() + " true"));
 
-    assertTrue(exception.getMessage().contains("unexpected trailing content"));
+    assertTrue(exception.getMessage().contains("Trailing token"));
   }
 
   @Test

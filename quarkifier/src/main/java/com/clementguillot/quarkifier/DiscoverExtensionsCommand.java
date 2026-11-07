@@ -3,8 +3,13 @@ package com.clementguillot.quarkifier;
 import com.clementguillot.quarkifier.extension.ExtensionInfo;
 import com.clementguillot.quarkifier.extension.ExtensionScanner;
 import com.clementguillot.quarkifier.extension.ExtensionScanner.ArtifactInput;
-import com.clementguillot.quarkifier.model.transport.StrictJson;
+import com.clementguillot.quarkifier.file.TabSeparatedManifestReader;
+import com.clementguillot.quarkifier.model.transport.BazelModelInputs.ExtensionDescriptor;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.databind.json.JsonMapper;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -20,8 +25,11 @@ import picocli.CommandLine.Option;
     name = "discover-extensions",
     description = "Read exact metadata from runtime extension descriptors.",
     mixinStandardHelpOptions = true)
-@SuppressWarnings({"PMD.ConsecutiveAppendsShouldReuse", "PMD.ConsecutiveLiteralAppends"})
 public final class DiscoverExtensionsCommand implements Callable<Integer> {
+
+  /** Writes the descriptor catalog, indented for a reader of the repository's files. */
+  private static final ObjectMapper CATALOG_MAPPER =
+      JsonMapper.builder().enable(SerializationFeature.INDENT_OUTPUT).build();
 
   @Option(
       names = "--classpath-file",
@@ -81,21 +89,8 @@ public final class DiscoverExtensionsCommand implements Callable<Integer> {
 
   private static List<ArtifactInput> readArtifacts(Path path) throws IOException {
     var result = new java.util.ArrayList<ArtifactInput>();
-    for (String rawLine : Files.readAllLines(path, StandardCharsets.UTF_8)) {
-      String line = rawLine.trim();
-      if (line.isEmpty()) {
-        continue;
-      }
-      int separator = line.indexOf('\t');
-      if (separator <= 0
-          || separator == line.length() - 1
-          || line.indexOf('\t', separator + 1) >= 0) {
-        throw new IllegalArgumentException(
-            "Invalid artifact manifest entry in " + path + ": " + line);
-      }
-      result.add(
-          new ArtifactInput(
-              line.substring(0, separator).trim(), Path.of(line.substring(separator + 1).trim())));
+    for (Map.Entry<String, String> entry : TabSeparatedManifestReader.readEntries(path)) {
+      result.add(new ArtifactInput(entry.getKey(), Path.of(entry.getValue())));
     }
     return List.copyOf(result);
   }
@@ -112,54 +107,36 @@ public final class DiscoverExtensionsCommand implements Callable<Integer> {
                 + " resolves to conflicting Quarkus extension descriptors");
       }
     }
-    StringBuilder json =
-        new StringBuilder(4096)
-            .append(
-                "{\n  \"schemaVersion\": \"quarkus-extension-descriptors-v1\",\n"
-                    + "  \"extensions\": [");
-    int index = 0;
-    for (ExtensionInfo extension : byRuntime.values()) {
-      json.append(index++ == 0 ? "\n" : ",\n");
-      json.append("    {\n");
-      member(json, "runtimeArtifact", extension.runtimeArtifact(), true);
-      member(json, "deploymentArtifact", extension.deploymentArtifact(), true);
-      array(json, "conditionalDependencies", extension.conditionalDependencies(), true);
-      array(json, "conditionalDevDependencies", extension.conditionalDevDependencies(), true);
-      array(json, "dependencyConditions", extension.dependencyConditions(), false);
-      json.append("    }");
-    }
-    json.append(index == 0 ? "]\n}\n" : "\n  ]\n}\n");
+    var catalog =
+        new ExtensionDescriptorCatalog(
+            "quarkus-extension-descriptors-v1",
+            byRuntime.values().stream()
+                .map(
+                    extension ->
+                        new ExtensionDescriptor(
+                            extension.runtimeArtifact(),
+                            extension.deploymentArtifact(),
+                            extension.conditionalDependencies(),
+                            extension.conditionalDevDependencies(),
+                            extension.dependencyConditions()))
+                .toList());
     Path parent = path.getParent();
     if (parent != null) {
       Files.createDirectories(parent);
     }
-    Files.writeString(path, json, StandardCharsets.UTF_8);
+    try (OutputStream output = Files.newOutputStream(path)) {
+      CATALOG_MAPPER.writeValue(output, catalog);
+    }
   }
+
+  /** The descriptor catalog document the repository rule reads. */
+  private record ExtensionDescriptorCatalog(
+      String schemaVersion, List<ExtensionDescriptor> extensions) {}
 
   private static boolean sameDescriptor(ExtensionInfo left, ExtensionInfo right) {
     return left.deploymentArtifact().equals(right.deploymentArtifact())
         && left.conditionalDependencies().equals(right.conditionalDependencies())
         && left.conditionalDevDependencies().equals(right.conditionalDevDependencies())
         && left.dependencyConditions().equals(right.dependencyConditions());
-  }
-
-  private static void member(StringBuilder json, String name, String value, boolean comma) {
-    json.append("      \"")
-        .append(name)
-        .append("\": \"")
-        .append(StrictJson.escape(value))
-        .append('"');
-    json.append(comma ? ",\n" : "\n");
-  }
-
-  private static void array(StringBuilder json, String name, List<String> values, boolean comma) {
-    json.append("      \"").append(name).append("\": [");
-    for (int index = 0; index < values.size(); index++) {
-      if (index > 0) {
-        json.append(", ");
-      }
-      json.append('"').append(StrictJson.escape(values.get(index))).append('"');
-    }
-    json.append(']').append(comma ? ",\n" : "\n");
   }
 }

@@ -1,6 +1,7 @@
 package com.clementguillot.quarkifier;
 
 import com.clementguillot.quarkifier.augmentation.AugmentationExecutor;
+import com.clementguillot.quarkifier.file.TabSeparatedManifestReader;
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.nio.file.Files;
@@ -326,23 +327,15 @@ public final class AugmentationCommand implements Callable<Integer> {
     if (file == null) {
       return Map.of();
     }
-    List<String> lines;
+    List<Map.Entry<String, String>> entries;
     try {
-      lines = Files.readAllLines(file);
+      entries = TabSeparatedManifestReader.readEntries(file);
     } catch (IOException e) {
       throw parameterException("Failed to read artifact paths file: " + file, e);
     }
     var paths = new LinkedHashMap<String, Path>();
-    for (String line : lines) {
-      if (line.isBlank()) {
-        continue;
-      }
-      int separator = line.indexOf('\t');
-      if (separator <= 0 || separator == line.length() - 1) {
-        throw parameterException(
-            "Artifact paths file " + file + " holds a line without two paths: " + line);
-      }
-      paths.put(line.substring(0, separator), Path.of(line.substring(separator + 1)));
+    for (Map.Entry<String, String> entry : entries) {
+      paths.put(entry.getKey(), Path.of(entry.getValue()));
     }
     return Collections.unmodifiableMap(paths);
   }

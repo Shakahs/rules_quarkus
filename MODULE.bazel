@@ -95,7 +95,7 @@ use_repo(
 )
 
 # JVM dependencies
-bazel_dep(name = "rules_java", version = "9.6.1")
+bazel_dep(name = "rules_java", version = "9.9.0")
 
 bazel_dep(name = "rules_jvm_external", version = "6.10")
 
@@ -126,6 +126,10 @@ maven.install(
         "io.quarkus:quarkus-core:3.39.5",
         "io.quarkus:quarkus-core-deployment:3.39.5",
         "io.quarkus.arc:arc:3.39.5",
+        # The model transport's JSON mapping, at the Jackson version Quarkus 3.39 pins
+        "com.fasterxml.jackson.core:jackson-databind:2.22.2",
+        # The tab-separated manifests the rules write
+        "org.apache.commons:commons-csv:1.14.1",
         # CLI framework
         "info.picocli:picocli:4.7.7",
         # Test framework
@@ -150,6 +154,10 @@ maven.install(
         "io.quarkus:quarkus-core:3.40.1.1",
         "io.quarkus:quarkus-core-deployment:3.40.1.1",
         "io.quarkus.arc:arc:3.40.1.1",
+        # The model transport's JSON mapping, at the Jackson version Quarkus 3.40 pins
+        "com.fasterxml.jackson.core:jackson-databind:2.21.7",
+        # The tab-separated manifests the rules write
+        "org.apache.commons:commons-csv:1.14.1",
         # CLI framework
         "info.picocli:picocli:4.7.7",
         # Test framework

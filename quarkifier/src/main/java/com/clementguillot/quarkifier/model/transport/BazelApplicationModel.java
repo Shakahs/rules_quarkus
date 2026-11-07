@@ -1,5 +1,7 @@
 package com.clementguillot.quarkifier.model.transport;
 
+import com.fasterxml.jackson.annotation.JsonSetter;
+import com.fasterxml.jackson.annotation.Nulls;
 import java.util.List;
 import java.util.Map;
 
@@ -63,8 +65,8 @@ public record BazelApplicationModel(
       List<String> paths,
       List<DependencyEdge> dependencies,
       ClasspathFacts classpath,
-      String workspaceModuleId,
-      String bazelLabel) {
+      @JsonSetter(nulls = Nulls.SET) String workspaceModuleId,
+      @JsonSetter(nulls = Nulls.SET) String bazelLabel) {
 
     public Node {
       paths = List.copyOf(paths);
@@ -109,7 +111,7 @@ public record BazelApplicationModel(
       List<ArtifactKey> dependencyConstraints,
       List<ArtifactKey> testClasspathExclusions,
       List<String> additionalTestClasspathElements,
-      String parentId) {
+      @JsonSetter(nulls = Nulls.SET) String parentId) {
 
     public WorkspaceModule {
       sourceSets = List.copyOf(sourceSets);

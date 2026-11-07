@@ -1,5 +1,6 @@
 package com.clementguillot.quarkifier.model;
 
+import com.clementguillot.quarkifier.file.VirtualThreadFileOperations;
 import com.clementguillot.quarkifier.model.transport.BazelApplicationModel;
 import com.clementguillot.quarkifier.model.transport.BazelApplicationModel.ArtifactCoordinates;
 import com.clementguillot.quarkifier.model.transport.BazelApplicationModel.DependencyEdge;
@@ -233,20 +234,25 @@ public final class ExplicitApplicationModelBuilder {
     }
 
     private void createDependencyBuilders() throws IOException {
-      for (Node node : source.nodes()) {
-        ArtifactCoordinates coordinates = node.coordinates();
-        var dependency =
-            ResolvedDependencyBuilder.newInstance()
-                .setGroupId(coordinates.groupId())
-                .setArtifactId(coordinates.artifactId())
-                .setClassifier(coordinates.classifier())
-                .setType(coordinates.type())
-                .setVersion(coordinates.version())
-                .setScope(scope(effectiveScopes.get(node.id())))
-                .setResolvedPaths(PathList.from(resolveArtifactPaths(node)));
-        applyClasspathFacts(node, dependency);
-        dependencies.put(node.id(), dependency);
-      }
+      // Each node's artifacts are resolved on a virtual thread of its own; the builders are
+      // created in the nodes' order.
+      VirtualThreadFileOperations.scatterAndGatherEachFile(
+          source.nodes(),
+          this::resolveArtifactPaths,
+          (node, artifactFiles) -> {
+            ArtifactCoordinates coordinates = node.coordinates();
+            var dependency =
+                ResolvedDependencyBuilder.newInstance()
+                    .setGroupId(coordinates.groupId())
+                    .setArtifactId(coordinates.artifactId())
+                    .setClassifier(coordinates.classifier())
+                    .setType(coordinates.type())
+                    .setVersion(coordinates.version())
+                    .setScope(scope(effectiveScopes.get(node.id())))
+                    .setResolvedPaths(PathList.from(artifactFiles));
+            applyClasspathFacts(node, dependency);
+            dependencies.put(node.id(), dependency);
+          });
     }
 
     /**
@@ -626,22 +632,27 @@ public final class ExplicitApplicationModelBuilder {
     }
 
     private void registerExtensionMetadata() throws IOException {
-      for (Node node : source.nodes()) {
-        Optional<Properties> descriptor = descriptor(node);
-        if (descriptor.isEmpty()) {
-          continue;
-        }
-        Properties props = descriptor.orElseThrow();
-        ResolvedDependencyBuilder dependency = dependencies.get(node.id());
-        runtimeExtensions.add(node.id());
-        extensionDescriptors.put(node.id(), props);
-        dependency.setRuntimeExtensionArtifact();
-        if (node.classpath().topLevelRuntimeExtension()) {
-          dependency.setFlags(DependencyFlags.TOP_LEVEL_RUNTIME_EXTENSION_ARTIFACT);
-        }
-        builder.handleExtensionProperties(props, dependency.getKey());
-        registerCapabilities(props, dependency);
+      // Each node's descriptor is read on a virtual thread of its own; the extensions are
+      // registered in the nodes' order.
+      VirtualThreadFileOperations.scatterAndGatherEachFile(
+          source.nodes(), this::descriptor, this::registerExtension);
+    }
+
+    /** Registers node {@code node} as an extension when its jar holds a descriptor. */
+    private void registerExtension(Node node, Optional<Properties> descriptor) {
+      if (descriptor.isEmpty()) {
+        return;
       }
+      Properties props = descriptor.orElseThrow();
+      ResolvedDependencyBuilder dependency = dependencies.get(node.id());
+      runtimeExtensions.add(node.id());
+      extensionDescriptors.put(node.id(), props);
+      dependency.setRuntimeExtensionArtifact();
+      if (node.classpath().topLevelRuntimeExtension()) {
+        dependency.setFlags(DependencyFlags.TOP_LEVEL_RUNTIME_EXTENSION_ARTIFACT);
+      }
+      builder.handleExtensionProperties(props, dependency.getKey());
+      registerCapabilities(props, dependency);
     }
 
     private Optional<Properties> descriptor(Node node) throws IOException {

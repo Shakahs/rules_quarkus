@@ -1,12 +1,13 @@
 package com.clementguillot.quarkifier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertTrue;
-
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 import org.junit.jupiter.api.Test;
@@ -95,11 +96,24 @@ class DiscoverExtensionsCommandTest {
                 descriptors.toString());
 
     assertEquals(0, exitCode);
-    String json = Files.readString(descriptors, StandardCharsets.UTF_8);
-    assertTrue(json.contains("\"runtimeArtifact\": \"custom.group:actual-runtime:tests:jar:9.1\""));
-    assertTrue(json.contains("\"conditionalDependencies\": [\"custom.group:feature:9.1\"]"));
-    assertTrue(json.contains("\"conditionalDevDependencies\": [\"custom.group:dev-helper:9.1\"]"));
-    assertTrue(json.contains("\"dependencyConditions\": [\"custom.group:trigger\"]"));
+    JsonNode catalog = new ObjectMapper().readTree(descriptors.toFile());
+    assertEquals("quarkus-extension-descriptors-v1", catalog.get("schemaVersion").textValue());
+    JsonNode extension = catalog.get("extensions").get(0);
+    assertEquals(
+        "custom.group:actual-runtime:tests:jar:9.1", extension.get("runtimeArtifact").textValue());
+    assertEquals(
+        List.of("custom.group:feature:9.1"), textValues(extension.get("conditionalDependencies")));
+    assertEquals(
+        List.of("custom.group:dev-helper:9.1"),
+        textValues(extension.get("conditionalDevDependencies")));
+    assertEquals(
+        List.of("custom.group:trigger"), textValues(extension.get("dependencyConditions")));
+  }
+
+  private static List<String> textValues(JsonNode array) {
+    var values = new java.util.ArrayList<String>();
+    array.forEach(value -> values.add(value.textValue()));
+    return values;
   }
 
   private Path extensionJar(String name, String deploymentArtifact) throws IOException {

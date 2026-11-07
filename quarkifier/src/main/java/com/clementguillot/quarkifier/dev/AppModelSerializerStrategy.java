@@ -5,7 +5,7 @@ import java.io.IOException;
 import java.nio.file.Path;
 
 /**
- * Strategy for serializing an {@link ApplicationModel} to a temp file.
+ * Strategy for serializing an {@link ApplicationModel} to a file.
  *
  * <p>Quarkus 3.31+ uses JSON-based serialization via {@code ApplicationModelSerializer}, while
  * earlier versions use Java Object Serialization via {@code BootstrapUtils}. This interface allows
@@ -14,11 +14,11 @@ import java.nio.file.Path;
 public interface AppModelSerializerStrategy {
 
   /**
-   * Serializes the application model to a temporary file.
+   * Serializes the application model to {@code output}.
    *
    * @param appModel the application model to serialize
-   * @return path to the serialized file
+   * @param output the file the model is written to
    * @throws IOException if serialization fails
    */
-  Path serialize(ApplicationModel appModel) throws IOException;
+  void serialize(ApplicationModel appModel, Path output) throws IOException;
 }

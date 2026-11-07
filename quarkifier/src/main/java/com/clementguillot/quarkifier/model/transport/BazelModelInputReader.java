@@ -1,23 +1,11 @@
 package com.clementguillot.quarkifier.model.transport;
 
-import static com.clementguillot.quarkifier.model.transport.StrictJsonReader.bool;
-import static com.clementguillot.quarkifier.model.transport.StrictJsonReader.enumeration;
-import static com.clementguillot.quarkifier.model.transport.StrictJsonReader.fields;
-import static com.clementguillot.quarkifier.model.transport.StrictJsonReader.mapArray;
-import static com.clementguillot.quarkifier.model.transport.StrictJsonReader.nonBlank;
-import static com.clementguillot.quarkifier.model.transport.StrictJsonReader.nullableString;
-import static com.clementguillot.quarkifier.model.transport.StrictJsonReader.objectMap;
-import static com.clementguillot.quarkifier.model.transport.StrictJsonReader.parseRoot;
-import static com.clementguillot.quarkifier.model.transport.StrictJsonReader.problem;
-import static com.clementguillot.quarkifier.model.transport.StrictJsonReader.required;
-import static com.clementguillot.quarkifier.model.transport.StrictJsonReader.schema;
-import static com.clementguillot.quarkifier.model.transport.StrictJsonReader.string;
-import static com.clementguillot.quarkifier.model.transport.StrictJsonReader.stringArray;
-import static com.clementguillot.quarkifier.model.transport.StrictJsonReader.stringMap;
+import static com.clementguillot.quarkifier.model.transport.TransportDocumentMapper.nonBlank;
+import static com.clementguillot.quarkifier.model.transport.TransportDocumentMapper.problem;
+import static com.clementguillot.quarkifier.model.transport.TransportDocumentMapper.readVersionedDocument;
 
 import com.clementguillot.quarkifier.model.transport.BazelApplicationModel.ArtifactCoordinates;
 import com.clementguillot.quarkifier.model.transport.BazelApplicationModel.ArtifactKey;
-import com.clementguillot.quarkifier.model.transport.BazelApplicationModel.DependencyScope;
 import com.clementguillot.quarkifier.model.transport.BazelModelInputs.ConditionalCatalog;
 import com.clementguillot.quarkifier.model.transport.BazelModelInputs.ConditionalCatalogNode;
 import com.clementguillot.quarkifier.model.transport.BazelModelInputs.DeploymentCatalog;
@@ -31,293 +19,98 @@ import com.clementguillot.quarkifier.model.transport.BazelModelInputs.RuntimeCat
 import com.clementguillot.quarkifier.model.transport.BazelModelInputs.TargetEdge;
 import com.clementguillot.quarkifier.model.transport.BazelModelInputs.TargetFragment;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-/** Strict readers for aspect fragments and generated runtime/deployment catalogs. */
-@SuppressWarnings({
-  "PMD.AvoidDuplicateLiterals",
-  "PMD.CouplingBetweenObjects",
-  "PMD.ExcessiveImports",
-  "PMD.GodClass",
-  "PMD.TooManyMethods",
-  "PMD.TooManyStaticImports",
-  // Mapper methods are consumed through method references in mapArray calls.
-  "PMD.UnusedPrivateMethod"
-})
+/**
+ * Strict readers for aspect fragments and generated runtime/deployment catalogs: each document is
+ * bound to its record ({@link TransportDocumentMapper}), then checked for what its JSON structure
+ * cannot say.
+ */
+@SuppressWarnings({"PMD.GodClass", "PMD.TooManyMethods"})
 public final class BazelModelInputReader {
-
-  private static final long MAX_DOCUMENT_BYTES = 64L * 1024L * 1024L;
 
   private BazelModelInputReader() {}
 
   // ---- Public entry points ----
 
   public static Roots readRoots(Path path) throws IOException {
-    return readRoots(readDocument(path));
+    return validated(readVersionedDocument(path, BazelModelInputs.ROOTS_SCHEMA, Roots.class));
   }
 
   public static Roots readRoots(String document) {
-    Map<String, Object> root = parseRoot(document);
-    fields(root, "$", "schemaVersion", "applicationLabel", "rootIds");
-    schema(root, BazelModelInputs.ROOTS_SCHEMA);
-    var result =
-        new Roots(string(root, "applicationLabel", "$"), stringArray(root, "rootIds", "$"));
-    nonBlank(result.applicationLabel(), "$.applicationLabel");
-    uniqueNonBlank(result.rootIds(), "$.rootIds", false);
-    return result;
+    return validated(readVersionedDocument(document, BazelModelInputs.ROOTS_SCHEMA, Roots.class));
   }
 
   public static TargetFragment readTargetFragment(Path path) throws IOException {
-    return readTargetFragment(readDocument(path));
+    return validated(
+        readVersionedDocument(path, BazelModelInputs.TARGET_SCHEMA, TargetFragment.class));
   }
 
   public static TargetFragment readTargetFragment(String document) {
-    Map<String, Object> root = parseRoot(document);
-    fields(
-        root,
-        "$",
-        "schemaVersion",
-        "targetId",
-        "bazelLabel",
-        "workspaceName",
-        "package",
-        "targetName",
-        "ruleKind",
-        "buildFile",
-        "neverlink",
-        "coordinates",
-        "runtimeOutputJars",
-        "outputDirectories",
-        "sourceJars",
-        "sources",
-        "resources",
-        "edges",
-        "testOnly");
-    schema(root, BazelModelInputs.TARGET_SCHEMA);
-    var result =
-        new TargetFragment(
-            string(root, "targetId", "$"),
-            string(root, "bazelLabel", "$"),
-            string(root, "workspaceName", "$"),
-            string(root, "package", "$"),
-            string(root, "targetName", "$"),
-            string(root, "ruleKind", "$"),
-            string(root, "buildFile", "$"),
-            bool(root, "neverlink", "$"),
-            nullableCoordinates(root, "coordinates", "$"),
-            mapArray(root, "runtimeOutputJars", "$", BazelModelInputReader::fileReference),
-            mapArray(root, "outputDirectories", "$", BazelModelInputReader::fileReference),
-            mapArray(root, "sourceJars", "$", BazelModelInputReader::fileReference),
-            mapArray(root, "sources", "$", BazelModelInputReader::fileReference),
-            mapArray(root, "resources", "$", BazelModelInputReader::fileReference),
-            mapArray(root, "edges", "$", BazelModelInputReader::targetEdge),
-            bool(root, "testOnly", "$"));
-    validateTargetFragment(result);
-    return result;
+    return validated(
+        readVersionedDocument(document, BazelModelInputs.TARGET_SCHEMA, TargetFragment.class));
   }
 
   public static RuntimeCatalog readRuntimeCatalog(Path path) throws IOException {
-    return readRuntimeCatalog(readDocument(path));
+    return validated(
+        readVersionedDocument(path, BazelModelInputs.RUNTIME_CATALOG_SCHEMA, RuntimeCatalog.class));
   }
 
   public static RuntimeCatalog readRuntimeCatalog(String document) {
-    Map<String, Object> root = parseRoot(document);
-    fields(root, "$", "schemaVersion", "nodes", "directArtifacts", "conflictResolution");
-    schema(root, BazelModelInputs.RUNTIME_CATALOG_SCHEMA);
-    var result =
-        new RuntimeCatalog(
-            mapArray(root, "nodes", "$", BazelModelInputReader::runtimeNode),
-            stringArray(root, "directArtifacts", "$"),
-            stringMap(root, "conflictResolution", "$"));
-    validateRuntimeCatalog(result);
-    return result;
+    return validated(
+        readVersionedDocument(
+            document, BazelModelInputs.RUNTIME_CATALOG_SCHEMA, RuntimeCatalog.class));
   }
 
   public static DeploymentCatalog readDeploymentCatalog(Path path) throws IOException {
-    return readDeploymentCatalog(readDocument(path));
+    return validated(
+        readVersionedDocument(
+            path, BazelModelInputs.DEPLOYMENT_CATALOG_SCHEMA, DeploymentCatalog.class));
   }
 
   public static DeploymentCatalog readDeploymentCatalog(String document) {
-    Map<String, Object> root = parseRoot(document);
-    fields(
-        root,
-        "$",
-        "schemaVersion",
-        "resolver",
-        "resolverReportVersion",
-        "roots",
-        "droppedRoots",
-        "nodes",
-        "conflictResolution");
-    schema(root, BazelModelInputs.DEPLOYMENT_CATALOG_SCHEMA);
-    var result =
-        new DeploymentCatalog(
-            string(root, "resolver", "$"),
-            string(root, "resolverReportVersion", "$"),
-            stringArray(root, "roots", "$"),
-            stringArray(root, "droppedRoots", "$"),
-            mapArray(root, "nodes", "$", BazelModelInputReader::deploymentNode),
-            stringMap(root, "conflictResolution", "$"));
-    validateDeploymentCatalog(result);
-    return result;
+    return validated(
+        readVersionedDocument(
+            document, BazelModelInputs.DEPLOYMENT_CATALOG_SCHEMA, DeploymentCatalog.class));
   }
 
   public static ConditionalCatalog readConditionalCatalog(Path path) throws IOException {
-    return readConditionalCatalog(readDocument(path));
+    return validated(
+        readVersionedDocument(
+            path, BazelModelInputs.CONDITIONAL_CATALOG_SCHEMA, ConditionalCatalog.class));
   }
 
   public static ConditionalCatalog readConditionalCatalog(String document) {
-    Map<String, Object> root = parseRoot(document);
-    fields(
-        root,
-        "$",
-        "schemaVersion",
-        "resolver",
-        "resolverReportVersion",
-        "roots",
-        "nodes",
-        "extensions",
-        "conflictResolution");
-    schema(root, BazelModelInputs.CONDITIONAL_CATALOG_SCHEMA);
-    var result =
-        new ConditionalCatalog(
-            string(root, "resolver", "$"),
-            string(root, "resolverReportVersion", "$"),
-            stringArray(root, "roots", "$"),
-            mapArray(root, "nodes", "$", BazelModelInputReader::conditionalNode),
-            mapArray(root, "extensions", "$", BazelModelInputReader::extensionDescriptor),
-            stringMap(root, "conflictResolution", "$"));
-    validateConditionalCatalog(result);
-    return result;
+    return validated(
+        readVersionedDocument(
+            document, BazelModelInputs.CONDITIONAL_CATALOG_SCHEMA, ConditionalCatalog.class));
   }
 
   public static PlatformCatalog readPlatformCatalog(Path path) throws IOException {
-    return readPlatformCatalog(readDocument(path));
+    return validated(
+        readVersionedDocument(
+            path, BazelModelInputs.PLATFORM_CATALOG_SCHEMA, PlatformCatalog.class));
   }
 
   public static PlatformCatalog readPlatformCatalog(String document) {
-    Map<String, Object> root = parseRoot(document);
-    fields(root, "$", "schemaVersion", "imports", "propertyFiles", "properties");
-    schema(root, BazelModelInputs.PLATFORM_CATALOG_SCHEMA);
-    var result =
-        new PlatformCatalog(
-            mapArray(root, "imports", "$", BazelModelInputReader::coordinates),
-            stringArray(root, "propertyFiles", "$"),
-            stringMap(root, "properties", "$"));
-    validatePlatformCatalog(result);
-    return result;
-  }
-
-  // ---- Object mappers ----
-
-  private static FileReference fileReference(Map<String, Object> value, String path) {
-    fields(value, path, "path", "shortPath", "owner", "isSource");
-    return new FileReference(
-        string(value, "path", path),
-        string(value, "shortPath", path),
-        nullableString(value, "owner", path),
-        bool(value, "isSource", path));
-  }
-
-  private static TargetEdge targetEdge(Map<String, Object> value, String path) {
-    fields(value, path, "targetId", "relation", "scope", "optional", "exclusions");
-    return new TargetEdge(
-        string(value, "targetId", path),
-        string(value, "relation", path),
-        enumeration(value, "scope", path, DependencyScope.class),
-        bool(value, "optional", path),
-        mapArray(value, "exclusions", path, BazelModelInputReader::artifactKey));
-  }
-
-  private static ArtifactKey artifactKey(Map<String, Object> value, String path) {
-    fields(value, path, "groupId", "artifactId");
-    return new ArtifactKey(string(value, "groupId", path), string(value, "artifactId", path));
-  }
-
-  private static RuntimeCatalogNode runtimeNode(Map<String, Object> value, String path) {
-    fields(
-        value,
-        path,
-        "coordinateKey",
-        "targetName",
-        "coordinates",
-        "dependencies",
-        "optional",
-        "exclusions");
-    return new RuntimeCatalogNode(
-        string(value, "coordinateKey", path),
-        string(value, "targetName", path),
-        coordinates(
-            objectMap(required(value, "coordinates", path), path + ".coordinates"),
-            path + ".coordinates"),
-        stringArray(value, "dependencies", path),
-        bool(value, "optional", path),
-        stringArray(value, "exclusions", path));
-  }
-
-  static ArtifactCoordinates coordinates(Map<String, Object> value, String path) {
-    fields(value, path, "groupId", "artifactId", "classifier", "type", "version");
-    return new ArtifactCoordinates(
-        string(value, "groupId", path),
-        string(value, "artifactId", path),
-        string(value, "classifier", path),
-        string(value, "type", path),
-        string(value, "version", path));
-  }
-
-  private static ArtifactCoordinates nullableCoordinates(
-      Map<String, Object> value, String field, String path) {
-    Object raw = required(value, field, path);
-    if (raw == null) {
-      return null;
-    }
-    return coordinates(objectMap(raw, path + "." + field), path + "." + field);
-  }
-
-  private static DeploymentCatalogNode deploymentNode(Map<String, Object> value, String path) {
-    fields(value, path, "coordinate", "repoPath", "dependencies", "exclusions");
-    return new DeploymentCatalogNode(
-        string(value, "coordinate", path),
-        string(value, "repoPath", path),
-        stringArray(value, "dependencies", path),
-        stringArray(value, "exclusions", path));
-  }
-
-  private static ConditionalCatalogNode conditionalNode(Map<String, Object> value, String path) {
-    fields(value, path, "coordinate", "repoPath", "dependencies", "exclusions");
-    return new ConditionalCatalogNode(
-        string(value, "coordinate", path),
-        string(value, "repoPath", path),
-        stringArray(value, "dependencies", path),
-        stringArray(value, "exclusions", path));
-  }
-
-  private static ExtensionDescriptor extensionDescriptor(Map<String, Object> value, String path) {
-    fields(
-        value,
-        path,
-        "runtimeArtifact",
-        "deploymentArtifact",
-        "conditionalDependencies",
-        "conditionalDevDependencies",
-        "dependencyConditions");
-    return new ExtensionDescriptor(
-        string(value, "runtimeArtifact", path),
-        string(value, "deploymentArtifact", path),
-        stringArray(value, "conditionalDependencies", path),
-        stringArray(value, "conditionalDevDependencies", path),
-        stringArray(value, "dependencyConditions", path));
+    return validated(
+        readVersionedDocument(
+            document, BazelModelInputs.PLATFORM_CATALOG_SCHEMA, PlatformCatalog.class));
   }
 
   // ---- Validation ----
 
-  private static void validateTargetFragment(TargetFragment value) {
+  private static Roots validated(Roots value) {
+    nonBlank(value.applicationLabel(), "$.applicationLabel");
+    uniqueNonBlank(value.rootIds(), "$.rootIds", false);
+    return value;
+  }
+
+  private static TargetFragment validated(TargetFragment value) {
     nonBlank(value.targetId(), "$.targetId");
     nonBlank(value.bazelLabel(), "$.bazelLabel");
     if (!value.targetId().equals(value.bazelLabel())
@@ -338,6 +131,7 @@ public final class BazelModelInputReader {
     validateFiles(value.sources(), "$.sources", true);
     validateFiles(value.resources(), "$.resources", true);
     validateEdges(value);
+    return value;
   }
 
   private static void validateEdges(TargetFragment value) {
@@ -360,7 +154,7 @@ public final class BazelModelInputReader {
     }
   }
 
-  private static void validateRuntimeCatalog(RuntimeCatalog value) {
+  private static RuntimeCatalog validated(RuntimeCatalog value) {
     var coordinates = new HashSet<String>();
     var targetNames = new HashSet<String>();
     for (int index = 0; index < value.nodes().size(); index++) {
@@ -392,9 +186,10 @@ public final class BazelModelInputReader {
       }
     }
     validateStringMap(value.conflictResolution(), "$.conflictResolution");
+    return value;
   }
 
-  private static void validateDeploymentCatalog(DeploymentCatalog value) {
+  private static DeploymentCatalog validated(DeploymentCatalog value) {
     nonBlank(value.resolver(), "$.resolver");
     nonBlank(value.resolverReportVersion(), "$.resolverReportVersion");
     uniqueNonBlank(value.roots(), "$.roots", true);
@@ -421,9 +216,10 @@ public final class BazelModelInputReader {
       }
     }
     validateStringMap(value.conflictResolution(), "$.conflictResolution");
+    return value;
   }
 
-  private static void validateConditionalCatalog(ConditionalCatalog value) {
+  private static ConditionalCatalog validated(ConditionalCatalog value) {
     nonBlank(value.resolver(), "$.resolver");
     uniqueNonBlank(value.roots(), "$.roots", true);
     var coordinates = new HashSet<String>();
@@ -460,6 +256,7 @@ public final class BazelModelInputReader {
     }
     validateExtensions(value.extensions(), coordinates);
     validateStringMap(value.conflictResolution(), "$.conflictResolution");
+    return value;
   }
 
   private static void validateExtensions(
@@ -488,7 +285,7 @@ public final class BazelModelInputReader {
     }
   }
 
-  private static void validatePlatformCatalog(PlatformCatalog result) {
+  private static PlatformCatalog validated(PlatformCatalog result) {
     var imports = new HashSet<String>();
     for (int index = 0; index < result.imports().size(); index++) {
       ArtifactCoordinates coord = result.imports().get(index);
@@ -501,15 +298,8 @@ public final class BazelModelInputReader {
       }
     }
     uniqueNonBlank(result.propertyFiles(), "$.propertyFiles", false);
-    result
-        .properties()
-        .forEach(
-            (key, value) -> {
-              nonBlank(key, "$.properties key");
-              if (value == null) {
-                throw problem("$.properties." + key, "must not be null");
-              }
-            });
+    result.properties().keySet().forEach(key -> nonBlank(key, "$.properties key"));
+    return result;
   }
 
   // ---- Validation helpers ----
@@ -581,9 +371,6 @@ public final class BazelModelInputReader {
   private static void validateCoordinates(ArtifactCoordinates value, String path) {
     nonBlank(value.groupId(), path + ".groupId");
     nonBlank(value.artifactId(), path + ".artifactId");
-    if (value.classifier() == null) {
-      throw problem(path + ".classifier", "must not be null");
-    }
     nonBlank(value.type(), path + ".type");
     nonBlank(value.version(), path + ".version");
   }
@@ -620,12 +407,5 @@ public final class BazelModelInputReader {
           nonBlank(key, path + " key");
           nonBlank(element, path + "." + key);
         });
-  }
-
-  private static String readDocument(Path path) throws IOException {
-    if (Files.size(path) > MAX_DOCUMENT_BYTES) {
-      throw new BazelApplicationModelException("Model input exceeds size limit: " + path);
-    }
-    return Files.readString(path, StandardCharsets.UTF_8);
   }
 }

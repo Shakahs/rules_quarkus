@@ -1,6 +1,9 @@
 package com.clementguillot.quarkifier.model.transport;
 
 import com.clementguillot.quarkifier.model.transport.BazelApplicationModel.ArtifactCoordinates;
+import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.annotation.JsonSetter;
+import com.fasterxml.jackson.annotation.Nulls;
 import java.util.List;
 import java.util.Map;
 
@@ -28,12 +31,12 @@ public final class BazelModelInputs {
       String targetId,
       String bazelLabel,
       String workspaceName,
-      String packageName,
+      @JsonProperty("package") String packageName,
       String targetName,
       String ruleKind,
       String buildFile,
       boolean neverlink,
-      ArtifactCoordinates coordinates,
+      @JsonSetter(nulls = Nulls.SET) ArtifactCoordinates coordinates,
       List<FileReference> runtimeOutputJars,
       List<FileReference> outputDirectories,
       List<FileReference> sourceJars,
@@ -91,7 +94,11 @@ public final class BazelModelInputs {
     }
   }
 
-  public record FileReference(String path, String shortPath, String owner, boolean source) {}
+  public record FileReference(
+      String path,
+      String shortPath,
+      @JsonSetter(nulls = Nulls.SET) String owner,
+      @JsonProperty("isSource") boolean source) {}
 
   public record TargetEdge(
       String targetId,

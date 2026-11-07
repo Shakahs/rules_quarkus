@@ -26,6 +26,7 @@ import com.clementguillot.quarkifier.model.transport.BazelModelInputs.RuntimeCat
 import com.clementguillot.quarkifier.model.transport.BazelModelInputs.RuntimeCatalogNode;
 import com.clementguillot.quarkifier.model.transport.BazelModelInputs.TargetEdge;
 import com.clementguillot.quarkifier.model.transport.BazelModelInputs.TargetFragment;
+import com.clementguillot.quarkifier.file.VirtualThreadFileOperations;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
@@ -833,37 +834,51 @@ public final class BazelApplicationModelAssembler {
     }
 
     private void scanExtensionDescriptors() throws IOException {
+      List<String> jarNodeIds = new ArrayList<>();
       for (String id : runtimeNodeIds) {
-        MutableNode node = nodes.get(id);
-        if (!"jar".equals(node.coordinates.type())) {
-          continue;
+        if ("jar".equals(nodes.get(id).coordinates.type())) {
+          jarNodeIds.add(id);
         }
-        String deployment = extensionDeployment(node);
-        String runtime = BazelArtifactCoordinates.canonical(node.coordinates);
-        ExtensionDescriptor catalogDescriptor = descriptorsByRuntime.get(runtime);
-        if (catalogDescriptor != null) {
-          String catalogDeployment =
-              BazelArtifactCoordinates.canonical(
-                  BazelArtifactCoordinates.parse(catalogDescriptor.deploymentArtifact()));
-          if (deployment == null) {
-            fail(
-                "resolver catalog identifies "
-                    + runtime
-                    + " as an extension but its jar has no descriptor");
-          }
-          if (!deployment.equals(catalogDeployment)) {
-            fail(
-                "extension descriptor for "
-                    + runtime
-                    + " declares "
-                    + deployment
-                    + " but the resolver catalog declares "
-                    + catalogDeployment);
-          }
+      }
+      // Each jar's descriptor is read on a virtual thread of its own, from an immutable copy of
+      // the node's archives; the results are checked in the nodes' order.
+      Map<String, List<String>> archivesByNode = new LinkedHashMap<>();
+      for (String id : jarNodeIds) {
+        archivesByNode.put(id, List.copyOf(nodes.get(id).archives));
+      }
+      Map<String, List<String>> immutableArchivesByNode = Map.copyOf(archivesByNode);
+      VirtualThreadFileOperations.scatterAndGatherEachFile(
+          jarNodeIds,
+          id -> Optional.ofNullable(extensionDeployment(id, immutableArchivesByNode.get(id))),
+          (id, deployment) -> checkExtensionDeployment(id, deployment.orElse(null)));
+    }
+
+    /** Checks the deployment artifact the descriptor of node {@code id} names, and records it. */
+    private void checkExtensionDeployment(String id, String deployment) {
+      String runtime = BazelArtifactCoordinates.canonical(nodes.get(id).coordinates);
+      ExtensionDescriptor catalogDescriptor = descriptorsByRuntime.get(runtime);
+      if (catalogDescriptor != null) {
+        String catalogDeployment =
+            BazelArtifactCoordinates.canonical(
+                BazelArtifactCoordinates.parse(catalogDescriptor.deploymentArtifact()));
+        if (deployment == null) {
+          fail(
+              "resolver catalog identifies "
+                  + runtime
+                  + " as an extension but its jar has no descriptor");
         }
-        if (deployment != null) {
-          extensionDeployments.put(id, deployment);
+        if (!deployment.equals(catalogDeployment)) {
+          fail(
+              "extension descriptor for "
+                  + runtime
+                  + " declares "
+                  + deployment
+                  + " but the resolver catalog declares "
+                  + catalogDeployment);
         }
+      }
+      if (deployment != null) {
+        extensionDeployments.put(id, deployment);
       }
     }
 
@@ -1206,9 +1221,9 @@ public final class BazelApplicationModelAssembler {
       }
     }
 
-    private String extensionDeployment(MutableNode node) throws IOException {
+    private String extensionDeployment(String nodeId, List<String> archives) throws IOException {
       String result = null;
-      for (String rawPath : node.archives) {
+      for (String rawPath : archives) {
         if (rawPath.endsWith(".jar")) {
           Optional<Properties> descriptor = ExtensionDescriptorReader.readFromJar(Path.of(rawPath));
           if (descriptor.isPresent()) {
@@ -1221,7 +1236,7 @@ public final class BazelApplicationModelAssembler {
             if (result != null && !result.equals(candidate)) {
               fail(
                   "node "
-                      + node.id
+                      + nodeId
                       + " resolves to conflicting extension deployment artifacts "
                       + result
                       + " and "
@@ -1426,19 +1441,29 @@ public final class BazelApplicationModelAssembler {
     private Platform materializePlatform() throws IOException {
       var properties = new LinkedHashMap<String, String>();
       var releases = new LinkedHashMap<String, PlatformRelease>();
+      List<Path> propertyFiles = new ArrayList<>();
       for (String repoPath : inputs.platformCatalog().propertyFiles()) {
         String actionPath = inputs.platformPropertyPaths().get(repoPath);
         if (actionPath == null) {
           fail("platform properties file " + repoPath + " has no action input mapping");
         }
-        Properties loaded = new Properties();
-        try (InputStream input = Files.newInputStream(Path.of(actionPath))) {
-          loaded.load(input);
-        }
-        for (String name : loaded.stringPropertyNames()) {
-          collectPlatformProperty(name, loaded.getProperty(name), properties, releases, false);
-        }
+        propertyFiles.add(Path.of(actionPath));
       }
+      // The files are read concurrently and collected in the catalog's order.
+      VirtualThreadFileOperations.scatterAndGatherEachFile(
+          propertyFiles,
+          file -> {
+            Properties loaded = new Properties();
+            try (InputStream input = Files.newInputStream(file)) {
+              loaded.load(input);
+            }
+            return loaded;
+          },
+          (file, loaded) -> {
+            for (String name : loaded.stringPropertyNames()) {
+              collectPlatformProperty(name, loaded.getProperty(name), properties, releases, false);
+            }
+          });
       for (Map.Entry<String, String> property : inputs.platformCatalog().properties().entrySet()) {
         collectPlatformProperty(property.getKey(), property.getValue(), properties, releases, true);
       }

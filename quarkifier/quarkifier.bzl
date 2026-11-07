@@ -34,6 +34,10 @@ def quarkifier_targets(minor, maven_repo):
     java_library(
         name = lib_name,
         srcs = native.glob(["src/main/java/**/*.java"]) + native.glob(["src/main/java_{minor}/**/*.java".format(minor = minor)]),
+        # VirtualThreadFileOperations runs its file operations in StructuredTaskScope, a preview
+        # API in Java 25: every compilation reading the class and every JVM running it enables
+        # preview features.
+        javacopts = ["--enable-preview"],
         resources = native.glob(["src/main/resources/**/*"]),
         visibility = ["//quarkifier:__pkg__"],
         deps = [
@@ -60,11 +64,20 @@ def quarkifier_targets(minor, maven_repo):
             # Parse SmallRye configuration expressions so every referenced
             # value can be checked for hermetic source provenance.
             maven_repo + "//:io_smallrye_common_smallrye_common_expression",
+            # Writes a JVM package as a container image layer (FastJarImageLayer).
+            maven_repo + "//:org_apache_commons_commons_compress",
+            # Maps the model transport's JSON documents (TransportDocumentMapper).
+            maven_repo + "//:com_fasterxml_jackson_core_jackson_annotations",
+            maven_repo + "//:com_fasterxml_jackson_core_jackson_core",
+            maven_repo + "//:com_fasterxml_jackson_core_jackson_databind",
+            # Parses the tab-separated manifests (TabSeparatedManifestReader).
+            maven_repo + "//:org_apache_commons_commons_csv",
         ],
     )
 
     java_binary(
         name = bin_name,
+        jvm_flags = ["-XX:+UseCompactObjectHeaders", "--enable-preview"],
         main_class = "com.clementguillot.quarkifier.QuarkifierLauncher",
         visibility = ["//visibility:public"],
         runtime_deps = [":" + lib_name],
@@ -78,6 +91,8 @@ def quarkifier_targets(minor, maven_repo):
             "--select-package=com.clementguillot.quarkifier",
             "--fail-if-no-tests",
         ],
+        javacopts = ["--enable-preview"],
+        jvm_flags = ["--enable-preview"],
         main_class = "org.junit.platform.console.ConsoleLauncher",
         use_testrunner = False,
         deps = [
@@ -85,6 +100,8 @@ def quarkifier_targets(minor, maven_repo):
             "@bazel_remote_apis//build/bazel/remote/execution/v2:remote_execution_java_proto",
             "@bazel_worker_java//:worker_protocol_java_proto",
             "@protobuf//java/core",
+            maven_repo + "//:com_fasterxml_jackson_core_jackson_core",
+            maven_repo + "//:com_fasterxml_jackson_core_jackson_databind",
             maven_repo + "//:io_quarkus_quarkus_bootstrap_app_model",
             maven_repo + "//:io_quarkus_quarkus_bootstrap_core",
             # CodeGenerationExecutorTest pins the CodeGenerator.initAndRun
@@ -92,6 +109,7 @@ def quarkifier_targets(minor, maven_repo):
             maven_repo + "//:io_quarkus_quarkus_core_deployment",
             maven_repo + "//:io_quarkus_quarkus_development_mode_spi",
             maven_repo + "//:info_picocli_picocli",
+            maven_repo + "//:org_apache_commons_commons_compress",
             maven_repo + "//:org_jboss_logging_jboss_logging",
             maven_repo + "//:org_junit_jupiter_junit_jupiter",
             maven_repo + "//:org_junit_platform_junit_platform_console_standalone",
