@@ -2,21 +2,24 @@
 
 Runs Quarkus JUnit 5 tests under Bazel by:
 1. Assembling the runtime and deployment classpaths
-2. At test time, invoking the quarkifier in test mode to serialize an
-   ApplicationModel from the actual runfiles jar paths
-3. Launching JUnit ConsoleLauncher either with @QuarkusTest's in-process
-   bootstrap or with metadata for an @QuarkusIntegrationTest artifact
+2. At test time, invoking the quarkifier to serialize an ApplicationModel
+   from the actual runfiles jar paths
+3. Launching a JUnit Platform session over @QuarkusTest classes
+   (TestJvmEntryPoint, optionally restored from a quarkus_test_checkpoint),
+   or JUnit ConsoleLauncher with metadata for an @QuarkusIntegrationTest
+   artifact
 
 The two-phase approach (model generation at test time, not build time) ensures
 that jar paths in the ApplicationModel match the actual runfiles locations.
 """
 
+load("@bazel_lib//lib:copy_to_directory.bzl", "copy_to_directory_bin_action")
 load("@bazel_skylib//lib:shell.bzl", "shell")
 load("@rules_java//java/common:java_common.bzl", "java_common")
 load("@rules_java//java/common:java_info.bzl", "JavaInfo")
 load("//quarkus:providers.bzl", "QuarkusAppInfo", "QuarkusNativeInfo")
 load("//quarkus/private:application_model_aspect.bzl", "QuarkusBazelTargetGraphInfo", "has_maven_artifact", "model_root_ids", "quarkus_application_model_aspect")
-load("//quarkus/private:build_properties.bzl", "validate_build_property_keys", "write_build_properties")
+load("//quarkus/private:build_properties.bzl", "validate_build_property_keys")
 load("//quarkus/private:classpath_utils.bzl", "collect_deployment_classpath", "collect_extension_runtime_jars", "collect_local_app_jars", "collect_runtime_classpath", "quarkus_extension_deployment_classpath_aspect", "write_runfiles_paths_file")
 load("//quarkus/private:coverage_transition.bzl", "disable_coverage_transition", "single_transitioned_target")
 load("//quarkus/private:model_assembly.bzl", "application_model_parts", "assemble_model_from_parts")
@@ -85,11 +88,13 @@ def _build_property_jvm_flags(build_properties):
     """
     return [shell.quote(flag) for flag in _build_property_system_properties(build_properties)]
 
-# The resident test-mode runtime JVM's own flags, which the declared build properties and the
-# test's flags follow, as the direct launcher orders them. QuarkusAugmentor reports each
-# augmentation's duration at debug level outside production mode: its category is raised so the
-# log times every one.
-_TEST_RUNTIME_JVM_FLAGS = [
+# The test JVM's own flags, which the declared build properties and the test's flags follow, as the
+# direct launcher orders them. QuarkusAugmentor reports each augmentation's duration at debug level
+# outside production mode: its category is raised so the log times every one. Quarkus finds a test
+# class's application classes by mapping its class directory's path (PathTestHelper); a test
+# classes directory is a `.quarkus-classes` directory, as each library's canonical class directory
+# is, and holds the tests' classes alone.
+_TEST_JVM_FLAGS = [
     "-XX:+UseCompactObjectHeaders",
     "--enable-preview",
     "-Djava.util.logging.manager=org.jboss.logmanager.LogManager",
@@ -99,45 +104,107 @@ _TEST_RUNTIME_JVM_FLAGS = [
     "--add-opens=java.base/java.util=ALL-UNNAMED",
     "-Dplatform.quarkus.native.builder-image=" + DEFAULT_NATIVE_BUILDER_IMAGE,
     "-Dquarkus.package.jar.type=fast-jar",
-    # QuarkusAugmentor collects build metrics in dev launch mode, the continuous testing runtime's,
-    # whenever this is unset, and writes target/build-metrics.json after each augmentation for the
-    # Dev UI, which the runtime does not serve. A write in progress when the JVM checkpoints leaves
-    # the file open, and the restored JVM cannot reopen it.
-    "-Dquarkus.builder.metrics.enabled=false",
+    "-DTEST_TO_MAIN_MAPPINGS=.quarkus-classes:.quarkus-classes",
 ]
 
 QuarkusTestCheckpointInfo = provider(
-    doc = "A test checkpoint: a test JVM whose Quarkus test mode has started and is idle.",
+    doc = "A test checkpoint: a test JVM that has loaded a suite's test classes and augmented their applications.",
     fields = {
         "archive": "The checkpoint, one zstd-compressed tar: `checkpoint/`, the JDK's checkpoint " +
-                   "image, and `runtime/`, the JVM's runtime directory, holding its session and the " +
-                   "jar it starts from.",
+                   "image, and `runtime/`, the JVM's runtime directory, holding its application " +
+                   "model, its class path and the files Quarkus wrote while augmenting.",
+    },
+)
+
+QuarkusTestClassesDirectoryInfo = provider(
+    doc = "One class directory holding the classes of a suite's test libraries.",
+    fields = {
+        "directory": "The directory, a `.quarkus-classes` tree artifact.",
+        "test_libraries": "The labels of the test libraries whose classes it holds.",
     },
 )
 
 _TAR_TOOLCHAIN_TYPE = "@tar.bzl//tar/toolchain:target_type"
+_COPY_TO_DIRECTORY_TOOLCHAIN_TYPE = "@bazel_lib//lib:copy_to_directory_toolchain_type"
 
-def _test_class_directory(ctx):
-    """The class directory of the test library compiling `test_classes`, or None.
-
-    The test JVM reads its tests' classes from this one directory, mounted at a fixed path, so
-    Quarkus's test discovery finds only this test's classes. It is `test_class_library`'s, or the
-    only dep's.
-    """
-    library = ctx.attr.test_class_library
-    if library:
-        matching = [dep for dep in ctx.attr.deps if dep.label == library.label]
-        if not matching:
-            fail("quarkus_test rule '{}': test_class_library {} is not one of deps".format(ctx.label.name, library.label))
-        dep = matching[0]
-    elif len(ctx.attr.deps) == 1:
-        dep = ctx.attr.deps[0]
-    else:
-        return None
+def _single_class_directory(rule_name, dep):
+    """The one canonical class directory the model describes `dep` by."""
     directories = dep[QuarkusBazelTargetGraphInfo].workspace_outputs if QuarkusBazelTargetGraphInfo in dep else []
     if len(directories) != 1:
-        fail("quarkus_test rule '{}': the test class library {} has no single class directory".format(ctx.label.name, dep.label))
+        fail("quarkus_test rule '{}': the test library {} has no single class directory".format(rule_name, dep.label))
     return directories[0]
+
+def _test_classes(ctx):
+    """The directory the test JVM reads the tests' classes from, and the libraries it holds.
+
+    Quarkus indexes one test class directory for every application it augments (AppMakerHelper),
+    as Maven's `target/test-classes` holds a module's every test class: the test JVM reads them from
+    `test_classes_directory`, or, for a test of one library, from that library's class directory.
+
+    Returns:
+        A struct with `directory` and `test_libraries` (labels), or None for a test that names no
+        test classes directory and has several deps.
+    """
+    if ctx.attr.test_classes_directory:
+        info = ctx.attr.test_classes_directory[QuarkusTestClassesDirectoryInfo]
+        dep_labels = [dep.label for dep in ctx.attr.deps]
+        missing = [str(label) for label in info.test_libraries if label not in dep_labels]
+        if missing:
+            fail("quarkus_test rule '{}': test_classes_directory holds test libraries that are not deps: {}".format(ctx.label.name, missing))
+        return struct(directory = info.directory, test_libraries = info.test_libraries)
+    if len(ctx.attr.deps) == 1:
+        dep = ctx.attr.deps[0]
+        return struct(directory = _single_class_directory(ctx.label.name, dep), test_libraries = [dep.label])
+    return None
+
+def _repository_relative_path(file):
+    """The path of `file` below its repository's root, as copy_to_directory roots it."""
+    if file.short_path.startswith("../"):
+        return file.short_path.split("/", 2)[2]
+    return file.short_path
+
+def _quarkus_test_classes_directory_impl(ctx):
+    directory = ctx.actions.declare_directory(ctx.label.name + ".quarkus-classes")
+    class_directories = [_single_class_directory(ctx.label.name, library) for library in ctx.attr.test_libraries]
+
+    # Two libraries holding a file at one path is a failure (allow_overwrites is off), so the
+    # directory holds each library's classes exactly.
+    copy_to_directory_bin_action(
+        ctx,
+        name = ctx.label.name,
+        dst = directory,
+        copy_to_directory_bin = ctx.toolchains[_COPY_TO_DIRECTORY_TOOLCHAIN_TYPE].copy_to_directory_info.bin,
+        files = class_directories,
+        root_paths = [_repository_relative_path(class_directory) for class_directory in class_directories],
+        include_external_repositories = ["**"],
+    )
+    return [
+        DefaultInfo(files = depset([directory])),
+        QuarkusTestClassesDirectoryInfo(
+            directory = directory,
+            test_libraries = [library.label for library in ctx.attr.test_libraries],
+        ),
+    ]
+
+quarkus_test_classes_directory = rule(
+    implementation = _quarkus_test_classes_directory_impl,
+    doc = """\
+Merges the class directories of a suite's test libraries into one, which every quarkus_test of the
+suite reads its tests' classes from (`test_classes_directory`).
+
+Quarkus augments a test application over one test class directory, as Maven's `target/test-classes`
+holds a module's every test class, so the suite's test checkpoint, which augments the applications
+of all its classes in one JVM, needs them all in one. A Bazel action builds it; no test copies a file.""",
+    attrs = {
+        "test_libraries": attr.label_list(
+            mandatory = True,
+            providers = [JavaInfo],
+            aspects = [quarkus_application_model_aspect],
+            doc = "The suite's test libraries, each with one class directory.",
+        ),
+    },
+    toolchains = [_COPY_TO_DIRECTORY_TOOLCHAIN_TYPE],
+)
 
 def _integration_version_error(rule_name, test_version, app_label, app_version):
     if test_version == app_version:
@@ -181,7 +248,7 @@ def _integration_artifact(ctx):
         artifact_type = artifact_type,
     )
 
-def _canonical_dep_classes(ctx):
+def _canonical_dep_classes(ctx, test_classes):
     """Presents each direct local dep by the class directory the model names for it.
 
     Quarkus decides what counts as a test class by comparing the classpath
@@ -200,8 +267,13 @@ def _canonical_dep_classes(ctx):
     bean declared in the test sources is exempt from unused-bean removal, so one
     reachable only through `Arc.container().select(...)` is dropped.
 
+    A test library's classes are presented by the test classes directory instead,
+    where the test JVM reads them (`_test_classes`): the first such library's jar
+    becomes that directory, and the others' are dropped.
+
     Args:
         ctx: Rule context.
+        test_classes: The test JVM's test classes (`_test_classes`), or None.
 
     Returns:
         A struct with `files` (the substituted directories, for runfiles),
@@ -211,6 +283,7 @@ def _canonical_dep_classes(ctx):
     files = []
     replace = {}
     drop = {}
+    test_classes_presented = False
     for dep in ctx.attr.deps:
         if JavaInfo not in dep or dep.label.workspace_name:
             continue
@@ -221,7 +294,14 @@ def _canonical_dep_classes(ctx):
         if not directories or not output_jars:
             continue
         files.extend(directories)
-        replace[output_jars[0].path] = directories
+        if test_classes and dep.label in test_classes.test_libraries:
+            if test_classes_presented:
+                drop[output_jars[0].path] = True
+            else:
+                replace[output_jars[0].path] = [test_classes.directory]
+                test_classes_presented = True
+        else:
+            replace[output_jars[0].path] = directories
         for jar in output_jars[1:]:
             drop[jar.path] = True
     return struct(files = files, replace = replace, drop = drop)
@@ -308,9 +388,13 @@ def _test_impl(ctx, integration):
     test_application = getattr(ctx.attr, "test_application", None)
     coverage_enabled = ctx.configuration.coverage_enabled and not integration
 
-    # An in-process Quarkus test runs in Quarkus test mode in its own JVM (test_worker_launcher),
-    # which a test checkpoint can restore; coverage and integration tests run the direct launcher.
+    # An in-process Quarkus test runs in a JUnit launcher session in its own JVM
+    # (test_worker_launcher), which a test checkpoint can restore; coverage and integration tests
+    # run the direct launcher.
     test_mode = not integration and not coverage_enabled
+    test_classes = _test_classes(ctx) if test_mode else None
+    if test_mode and not test_classes:
+        fail("quarkus_test rule '{}': a test of several deps names its test_classes_directory, the class directory of its test libraries".format(ctx.label.name))
     if test_mode:
         application_name = (test_application or ctx.attr.deps[0]).label.name
     else:
@@ -324,7 +408,7 @@ def _test_impl(ctx, integration):
     # every workspace class is indexed twice.
     # Extension runtime jars are excluded from direct_jars because they are not
     # local application outputs.
-    canonical = _canonical_dep_classes(ctx)
+    canonical = _canonical_dep_classes(ctx, test_classes)
     cp_file = write_runfiles_paths_file(ctx, "_cp.txt", _canonical(runtime_classpath.to_list(), canonical), ":")
     declared_build_properties = ctx.attr.build_properties if not integration else {}
     ext_rt_jars = collect_extension_runtime_jars(ctx.attr.deps)
@@ -338,9 +422,9 @@ def _test_impl(ctx, integration):
     tool_jar = ctx.file.quarkifier_tool
     java_runtime = ctx.attr._java_runtime[java_common.JavaRuntimeInfo]
     if test_mode and (ctx.attr.test_packages or not ctx.attr.test_classes):
-        fail("quarkus_test rule '{}': Quarkus test mode runs the classes test_classes names through its test selection, which takes classes, not packages".format(ctx.label.name))
+        fail("quarkus_test rule '{}': the test JVM selects the classes test_classes names, not packages".format(ctx.label.name))
     if ctx.attr.checkpoint and not test_mode:
-        fail("quarkus_test rule '{}': a test checkpoint restores a Quarkus test-mode JVM, which coverage does not run".format(ctx.label.name))
+        fail("quarkus_test rule '{}': a test checkpoint restores the test JVM, which coverage does not run".format(ctx.label.name))
     coverage_jars_file = None
     coverage_files = []
     coverage_runfiles = None
@@ -405,40 +489,22 @@ def _test_impl(ctx, integration):
     runfiles = runfiles.merge(data_runfiles)
 
     if test_mode:
-        if not ctx.file.test_mode_runtime or not ctx.attr.core_deployment_deps:
-            fail("Quarkus test mode requires the test-mode runtime and core deployment closure supplied by quarkus_test")
-
-        # The test JVM runs the dev jar's classpath: the core deployment closure, then the model's
-        # parent-first runtime artifacts (TestRuntimeSession). The Quarkifier reads each core
-        # deployment jar at its path below the runfiles directory, in class path order.
-        core_deployment_classpath = collect_runtime_classpath([ctx.attr.core_deployment_deps])
-        core_deployment_class_path_file = ctx.actions.declare_file(ctx.label.name + ".core-deployment-class-path.txt")
-        ctx.actions.write(core_deployment_class_path_file, "".join([
-            (file.short_path[3:] if file.short_path.startswith("../") else ctx.workspace_name + "/" + file.short_path) + "\n"
-            for file in core_deployment_classpath.to_list()
-        ]))
-        build_properties_file = write_build_properties(ctx, declared_build_properties)
-        runtime_jvm_flags = _TEST_RUNTIME_JVM_FLAGS + _build_property_system_properties(declared_build_properties) + ctx.attr.jvm_flags
-        test_mode_files = [core_deployment_class_path_file, ctx.file.test_mode_runtime, build_properties_file, ctx.file._test_runtime_resource_policies]
+        if not ctx.file.test_jvm_entry_point:
+            fail("quarkus_test rule '{}': the test JVM requires the entry point supplied by quarkus_test".format(ctx.label.name))
+        test_jvm_flags = _TEST_JVM_FLAGS + _build_property_system_properties(declared_build_properties) + ctx.attr.jvm_flags
+        test_jvm_files = [ctx.file.test_jvm_entry_point, ctx.file._test_runtime_resource_policies, test_classes.directory]
         checkpoint_path = ""
         if ctx.attr.checkpoint:
             checkpoint_archive = ctx.attr.checkpoint[QuarkusTestCheckpointInfo].archive
-            test_mode_files.append(checkpoint_archive)
+            test_jvm_files.append(checkpoint_archive)
             checkpoint_path = checkpoint_archive.short_path
-        test_class_directory = _test_class_directory(ctx)
-        test_class_directory_path = ""
-        if test_class_directory:
-            test_mode_files.append(test_class_directory)
-            test_class_directory_path = test_class_directory.short_path
-        elif ctx.attr.checkpoint:
-            fail("quarkus_test rule '{}': a test restoring a checkpoint names its test_class_library, the dep compiling test_classes".format(ctx.label.name))
 
         # bsdtar writes the checkpoint archive and reads it back, zstd-compressed.
         tar = ctx.toolchains[_TAR_TOOLCHAIN_TYPE]
-        test_mode_files.append(tar.tarinfo.binary)
+        test_jvm_files.append(tar.tarinfo.binary)
         runfiles = runfiles.merge(ctx.runfiles(
-            files = test_mode_files,
-            transitive_files = depset(transitive = [core_deployment_classpath, tar.default.files]),
+            files = test_jvm_files,
+            transitive_files = tar.default.files,
         ))
 
         worker_launcher = ctx.actions.declare_file(ctx.label.name + "_worker_test.sh")
@@ -447,20 +513,20 @@ def _test_impl(ctx, integration):
             output = worker_launcher,
             is_executable = True,
             substitutions = {
-                "%{app_name}": application_name,
                 "%{artifact_paths_file}": artifact_paths_file.short_path,
                 "%{bsdtar}": tar.tarinfo.binary.short_path,
-                "%{build_properties_file}": build_properties_file.short_path,
                 "%{checkpoint}": checkpoint_path,
-                "%{core_deployment_class_path}": core_deployment_class_path_file.short_path,
+                "%{class_path_file}": cp_file.short_path,
+                "%{fail_fast}": "true" if ctx.attr.fail_fast else "false",
+                "%{fail_if_no_tests}": "true" if ctx.attr.fail_if_no_tests else "false",
                 "%{java_home}": java_runtime.java_home_runfiles_path,
                 "%{model_file}": model.short_path,
                 "%{reports_helper}": ctx.file._reports_helper.short_path,
                 "%{runfiles_env}": "\n".join(runfiles_env),
-                "%{runtime_jvm_flags}": " ".join([shell.quote(flag) for flag in runtime_jvm_flags]),
+                "%{test_jvm_flags}": " ".join([shell.quote(flag) for flag in test_jvm_flags]),
                 "%{resource_policies}": ctx.file._test_runtime_resource_policies.short_path,
-                "%{test_class_directory}": test_class_directory_path,
-                "%{test_mode_runtime_jar}": ctx.file.test_mode_runtime.short_path,
+                "%{test_classes_directory}": test_classes.directory.short_path,
+                "%{test_jvm_entry_point_jar}": ctx.file.test_jvm_entry_point.short_path,
                 "%{test_selection}": shell.quote(",".join(ctx.attr.test_classes)),
                 "%{tool_jar}": tool_jar.short_path,
                 "%{workspace}": ctx.workspace_name,
@@ -509,20 +575,20 @@ def _quarkus_integration_test_impl(ctx):
 def _test_attrs(integration = False):
     dependency_cfg = disable_coverage_transition if integration else "target"
     attrs = {
-        "test_mode_runtime": attr.label(
+        "test_jvm_entry_point": attr.label(
             allow_single_file = [".jar"],
-            doc = "The test JVM's entry point, running Quarkus test mode (set by macro).",
+            doc = "The test JVM's entry point, a JUnit Platform launcher session (set by macro).",
         ),
         "checkpoint": attr.label(
             providers = [QuarkusTestCheckpointInfo],
-            doc = "The `quarkus_test_checkpoint` this test restores: its JVM resumes with Quarkus " +
-                  "test mode started and idle, and runs this test's classes on demand.",
+            doc = "The `quarkus_test_checkpoint` this test restores: its JVM resumes with the " +
+                  "suite's test classes loaded and their applications augmented, and runs this " +
+                  "test's classes.",
         ),
-        "test_class_library": attr.label(
-            doc = "The dep compiling `test_classes`, when deps holds several libraries: the test " +
-                  "JVM reads its tests' classes from this library's class directory alone, so " +
-                  "Quarkus's test discovery finds only them. A test restoring a `checkpoint` names " +
-                  "it unless deps is that one library.",
+        "test_classes_directory": attr.label(
+            providers = [QuarkusTestClassesDirectoryInfo],
+            doc = "The `quarkus_test_classes_directory` of the test libraries in deps, which the " +
+                  "test JVM reads the tests' classes from. A test of one library may omit it.",
         ),
         "_worker_launcher_template": attr.label(default = Label("//quarkus/private:test_worker_launcher.sh.tpl"), allow_single_file = True),
         "_reports_helper": attr.label(default = Label("//quarkus/private:test_reports.sh"), allow_single_file = True),
@@ -593,10 +659,6 @@ def _test_attrs(integration = False):
             allow_single_file = [".json"],
             mandatory = True,
             doc = "Internal runtime resolver graph catalog (set by macro).",
-        ),
-        "core_deployment_deps": attr.label(
-            providers = [JavaInfo],
-            doc = "Test-mode runtime infrastructure: bootstrap resolvers plus quarkus-core-deployment (set by macro).",
         ),
         "quarkus_version": attr.string(doc = "Quarkus version (set by macro)."),
         "test_classes": attr.string_list(
@@ -685,15 +747,19 @@ def _quarkus_test_checkpoint_impl(ctx):
     checkpoint = ctx.actions.declare_file(ctx.label.name + ".tar.zst")
     environment = dict(test[RunEnvironmentInfo].environment) if RunEnvironmentInfo in test else {}
 
-    # The test's launcher, run as the action, starts Quarkus test mode, checkpoints the idle JVM and
-    # writes the checkpoint here instead of running tests (test_worker_launcher.sh.tpl).
+    # The test's launcher, run as the action, loads the suite's test classes and augments their
+    # applications, checkpoints the JVM and writes the checkpoint here instead of running tests
+    # (test_worker_launcher.sh.tpl).
     environment["QUARKUS_TEST_CHECKPOINT_FILE"] = checkpoint.path
     ctx.actions.run(
         executable = test[DefaultInfo].files_to_run,
         outputs = [checkpoint],
+        # A test action's PATH is Bazel's default shell environment's: augmentation finds the
+        # container CLI the Dev Services run on there. `env` overrides it.
+        use_default_shell_env = True,
         env = environment,
         mnemonic = "QuarkusTestCheckpoint",
-        progress_message = "Checkpointing the started test application of %{label}",
+        progress_message = "Checkpointing the augmented test applications of %{label}",
     )
     return [
         DefaultInfo(files = depset([checkpoint])),
@@ -703,14 +769,16 @@ def _quarkus_test_checkpoint_impl(ctx):
 quarkus_test_checkpoint = rule(
     implementation = _quarkus_test_checkpoint_impl,
     doc = """\
-Checkpoints a quarkus_test's JVM with Quarkus test mode started and idle.
+Checkpoints a quarkus_test's JVM with the suite's test classes loaded and their applications augmented.
 
-The action runs `test`'s launcher, which starts test mode without running a test, pauses continuous
-testing and checkpoints the JVM (Warp, -XX:CRaCEngine=warp), then writes the image and the JVM's
-runtime directory as one zstd-compressed tar, its output. Each quarkus_test of the suite names this
-as its `checkpoint`: it reads the archive from its inputs, restores the JVM and runs its classes on
-demand. The action needs root
-and the kernel's mounts: its `exec_properties` must give it a Firecracker VM, as its tests'.""",
+The action runs `test`'s launcher, which opens a JUnit Platform launcher session, discovers the
+suite's every test class, so quarkus-junit's FacadeClassLoader loads them and augments an
+application for each of their test profiles and test resources, and checkpoints the JVM (Warp,
+-XX:CRaCEngine=warp), then writes the image and the JVM's runtime directory as one
+zstd-compressed tar, its output. Each quarkus_test of the suite names this as its `checkpoint`: it
+reads the archive from its inputs, restores the JVM and runs its classes in the session, in the
+applications it augmented. The action needs root and the kernel's mounts: its `exec_properties`
+must give it a Firecracker VM, as its tests'.""",
     attrs = {
         "test": attr.label(
             mandatory = True,

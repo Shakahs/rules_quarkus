@@ -1,8 +1,4 @@
 exports_files(
-    [
-        "JUnitXmlTestReport.java",
-        "QuarkusTestModeRuntime.java",
-        "TestModeRuntimeMain.java",
-    ],
+    ["TestJvmEntryPoint.java"],
     visibility = ["//visibility:public"],
 )

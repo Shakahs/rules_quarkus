@@ -1,53 +1,68 @@
 # Quarkus test checkpoints
 
-A `quarkus_test` runs its classes in Quarkus test mode (`quarkus:test`), the JVM upstream's
-continuous testing runs in. Starting that JVM — the JVM itself, test mode's augmentation and its
-warm-up — costs most of a test action's time, and is the same for every test of one suite. A
-`quarkus_test_checkpoint` pays it once: a Bazel action starts test mode, lets it go idle and
-checkpoints the JVM with the JDK's Warp engine (CRaC, `-XX:CRaCEngine=warp`). Its output is one
-zstd-compressed file. Each test that names the checkpoint reads that file from its inputs, restores
-the idle JVM and runs its own classes on demand.
+A `quarkus_test` runs its classes through JUnit Platform, on quarkus-junit's ordinary
+`@QuarkusTest` path, in one JUnit `LauncherSession` per JVM. Starting that JVM — the JVM itself,
+and quarkus-junit augmenting an application for each test profile and test resource — costs most
+of a test action's time, and is the same for every test of one suite. A `quarkus_test_checkpoint`
+pays it once: a Bazel action opens the session, discovers every class of the suite, which augments
+their applications, and checkpoints the JVM with the JDK's Warp engine (CRaC,
+`-XX:CRaCEngine=warp`). Its output is one zstd-compressed file. Each test that names the checkpoint
+reads that file from its inputs, restores the JVM and runs its own classes in the session, with no
+augmentation.
+
+## The suite's test classes
+
+Quarkus's test bootstrap reads a suite's test classes from one directory. A
+`quarkus_test_classes_directory` merges the class directories of the suite's test libraries into
+one, `<name>.quarkus-classes` (bazel_lib's `copy_to_directory`, which fails when two libraries hold
+the same file). Every test of the suite and its checkpoint name it as `test_classes_directory`, so
+the directory is at the same path in each of them; it replaces the test libraries' jars on the
+test's class path. `-DTEST_TO_MAIN_MAPPINGS=.quarkus-classes:.quarkus-classes` tells
+`PathTestHelper` that it is a test classes directory.
 
 ## The checkpoint action
 
 `quarkus_test_checkpoint(test = ...)` runs the named `quarkus_test`'s launcher as a build action,
 with `QUARKUS_TEST_CHECKPOINT_FILE` naming its output, `<name>.tar.zst`. The launcher:
 
-1. prepares the test-mode session (the Quarkifier's `test-runtime` step, below);
-2. starts `TestModeRuntimeMain checkpoint` with the runtime's JVM flags and
-   `-XX:CRaCEngine=warp -XX:CRaCCheckpointTo=/tmp/rules-quarkus/checkpoint -XX:CPUFeatures=generic`,
-   with the test classes directory empty;
-3. the JVM starts test mode with a first run that selects no test class, pauses continuous testing
-   (`TestSupport.stop`) and calls `org.crac.Core.checkpointRestore()`, so the image holds test mode
-   started and idle;
-4. writes the image and the runtime directory — the session's serialized model and context and
-   the jar the JVM starts from — as one zstd-compressed tar (bsdtar from `tar.bzl`'s target
-   toolchain), its output.
+1. writes the test JVM's application model and arguments (the Quarkifier's `test-runtime` step,
+   below);
+2. starts `TestJvmEntryPoint checkpoint <the suite's classes>` with the test's JVM flags and
+   `-XX:CRaCEngine=warp -XX:CRaCCheckpointTo=/tmp/rules-quarkus/checkpoint -XX:CPUFeatures=generic`;
+3. the JVM opens a `LauncherSession` and discovers the suite's classes. quarkus-junit's
+   `FacadeClassLoader` loads each `@QuarkusTest` class in an application it augments for that
+   class's profile and test resources, one per distinct key, and keeps them for the session. The
+   JVM then calls `org.crac.Core.checkpointRestore()` with the session open;
+4. writes the image and the runtime directory as one tar, zstd level 3 compressed on a thread per
+   online CPU (bsdtar from `tar.bzl`'s target toolchain,
+   `--options zstd:compression-level=3,zstd:threads=0`), its output.
 
 Generic CPU features let a test action on another executor's CPU restore the image. The JDK's
 resource policies (`test_runtime_resource_policies.yaml`) leave the files below
 `/tmp/rules-quarkus` open across the checkpoint and close sockets.
 
-`tools/quarkus/defs.bzl`'s `quarkus_test_classes` declares one checkpoint per suite, over a
-`quarkus_test` holding every class of the suite, and gives every class's test that checkpoint.
+`tools/quarkus/defs.bzl`'s `quarkus_test_classes` declares one test classes directory and one
+checkpoint per suite, over a `quarkus_test` holding every class of the suite, and gives every
+class's test both.
 
 ## The restoring test
 
 A `quarkus_test` with `checkpoint` set reads the archive from its inputs into
-`/tmp/rules-quarkus` and bind-mounts its own test library's class directory at the test classes
-directory: `test_class_library`, or its only dep. Quarkus's discovery indexes that directory on
-each run and augments an application for every test profile and test resource among the
-`@QuarkusTest` classes it finds, before it applies the class selection
-(`JunitTestRunner.discoverTestClasses`, `FacadeClassLoader`), so it finds only this test's classes
-and augments only the applications they use. The launcher exports the action's class selection
-(`QUARKUS_TEST_SELECTION`) and reports directory (`QUARKUS_TEST_REPORTS_DIR`), and starts the JDK
-with `-XX:CRaCRestoreFrom=/tmp/rules-quarkus/checkpoint`. The JDK updates `System.getenv()` on
-restore, so the restored JVM reads the action's environment; it runs the selected classes with
-`runSpecificTestSynchronously`, writes their JUnit XML and exits with their result. Nothing the
-action writes reaches its inputs.
+`/tmp/rules-quarkus`, exports the action's class selection (`QUARKUS_TEST_SELECTION`) and reports
+directory (`QUARKUS_TEST_REPORTS_DIR`), and starts the JDK with
+`-XX:CRaCRestoreFrom=/tmp/rules-quarkus/checkpoint`. The JDK updates `System.getenv()` on restore,
+so the restored JVM reads the action's environment. It executes the selected classes in the open
+session — their applications are already augmented — writes their JUnit XML and exits with their
+result. Nothing the action writes reaches its inputs.
 
-A `quarkus_test` without a checkpoint starts the same JVM directly (`TestModeRuntimeMain run`), with
-its classes as test mode's first run and its test library mounted the same way.
+A `quarkus_test` without a checkpoint starts the same JVM directly (`TestJvmEntryPoint run`).
+
+## Dev Services
+
+Quarkus discovers and starts a Compose project's services while it augments, and the augmented
+application keeps the addresses it found. Those must be the same in every VM restoring the
+checkpoint, so the Compose services' host ports are pinned. Dev mode and the tests therefore cannot
+run the Compose project on one host at once.
 
 ## Fixed paths
 
@@ -58,28 +73,25 @@ everything at the same paths in the checkpoint action and in every restoring act
 | --- | --- |
 | `/tmp/rules-quarkus` | a ramfs holding everything below |
 | `/tmp/rules-quarkus/runfiles` | the action's runfiles, bind-mounted |
-| `/tmp/rules-quarkus/runtime` | the session, the jar the JVM starts from, and its working directory |
+| `/tmp/rules-quarkus/runtime` | the application model, the JVM's argument file, its temporary directory, and its working directory, `project` |
 | `/tmp/rules-quarkus/checkpoint` | the JDK's checkpoint image |
-| `/tmp/rules-quarkus/test-classes` | the tests' classes: empty in the checkpoint action, the test library's class directory, bind-mounted, in a test action |
 | `/tmp/rules-quarkus/tmp` | the JVM's `TEST_TMPDIR` |
 | `/tmp/rules-quarkus/outputs` | the JVM's `TEST_UNDECLARED_OUTPUTS_DIR` |
 | `/tmp/rules-quarkus/test-jvm.log` | the JVM's output, printed into the test log |
 
-## The session
+## The test JVM's model and arguments
 
 The Quarkifier's `test-runtime` step reads the action's TEST model and writes:
 
-- the serialized application model, every artifact at its path below the mounted runfiles: the
-  external jars, and the dev modules — the application's and every reloadable workspace
-  dependency's class directories, and the workspace artifacts only the tests reach — which are
-  read there, not copied: the test JVM never reloads, so it runs from no dev session generation
-  and installs no `GenerationSwitch`. The tests' classes are read from the test classes directory;
-- the serialized test-mode context (`DevModeLauncher.buildTestModeContext`), with only the
-  application module's tests and continuous testing paused;
-- `test-mode-runtime.jar`, whose `Class-Path` is the dev jar's system class path
-  (`DevModeLauncher.systemClassPath`: the core deployment jars, then the parent-first runtime
-  artifacts) followed by `@rules_quarkus//testing:test_mode_runtime`;
-- `session-request.properties`, naming the model and the context.
+- `application-model.json`, every artifact at its path below the mounted runfiles: the external
+  jars, and the dev modules — the application's and every reloadable workspace dependency's class
+  directories, and the workspace artifacts only the tests reach — which are read there, not
+  copied. Every test library's classes are the suite's test classes directory;
+- `test-jvm-arguments`, the JVM's argument file:
+  `-Dquarkus-internal-test.serialized-app-model.path` naming the model, which Quarkus's test
+  bootstrap loads instead of resolving one (`BootstrapAppModelFactory`), and `-cp`, the test's
+  runtime class path below the mounted runfiles followed by `@rules_quarkus//testing:test_jvm_entry_point`;
+- `project`, the JVM's working directory, whose `target` Quarkus writes below.
 
 ## Invalidation
 

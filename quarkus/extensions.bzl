@@ -412,33 +412,34 @@ def _write_conditional_build(rctx, all_jars):
     """Materializes conditional candidates without placing them on the public runtime graph."""
     return _write_jar_build(rctx, "conditional", all_jars)
 
-def _write_test_mode_runtime_build(rctx):
-    """Builds the test JVM's entry point: Quarkus test mode running a test action's classes."""
+def _write_test_jvm_entry_point_build(rctx):
+    """Builds the test JVM's entry point: a JUnit Platform launcher session running a test's classes."""
     rctx.file("testing/BUILD.bazel", content = """\
 load("@rules_java//java:java_library.bzl", "java_library")
 load("@rules_java//java:java_single_jar.bzl", "java_single_jar")
 package(default_visibility = ["//visibility:public"])
-# The test JVM runs the entry point beside the core deployment closure, which provides these
-# Quarkus APIs; the entry point's jar must not carry a second copy of them.
+# The test JVM runs the entry point on the test's class path, which provides the JUnit Platform
+# launcher and reporting (the test infrastructure) and the CRaC API (quarkus-core's); the entry
+# point's jar must not carry a second copy of them.
 java_library(
-    name = "quarkus_test_mode_api",
+    name = "test_jvm_api",
     neverlink = True,
-    exports = ["//deployment:core"],
+    exports = [
+        "@maven//:org_crac_crac",
+        "@maven//:org_junit_platform_junit_platform_console_standalone",
+        "@maven//:org_junit_platform_junit_platform_launcher",
+    ],
 )
 java_library(
-    name = "test_mode_runtime_classes",
+    name = "test_jvm_entry_point_classes",
     testonly = True,
-    srcs = [
-        "@com_clementguillot_rules_quarkus//quarkus/testing/runtime:JUnitXmlTestReport.java",
-        "@com_clementguillot_rules_quarkus//quarkus/testing/runtime:QuarkusTestModeRuntime.java",
-        "@com_clementguillot_rules_quarkus//quarkus/testing/runtime:TestModeRuntimeMain.java",
-    ],
-    deps = [":quarkus_test_mode_api"],
+    srcs = ["@com_clementguillot_rules_quarkus//quarkus/testing/runtime:TestJvmEntryPoint.java"],
+    deps = [":test_jvm_api"],
 )
 java_single_jar(
-    name = "test_mode_runtime",
+    name = "test_jvm_entry_point",
     testonly = True,
-    deps = [":test_mode_runtime_classes"],
+    deps = [":test_jvm_entry_point_classes"],
 )
 """)
 
@@ -471,7 +472,7 @@ load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_dev_impl.bzl", 
 load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_extension_impl.bzl", "quarkus_extension_runtime_rule")
 load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_native_app_impl.bzl", "quarkus_native_app_rule")
 load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_native_container_app_impl.bzl", "quarkus_native_container_app_rule")
-load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_test_impl.bzl", _quarkus_integration_test = "quarkus_integration_test", _quarkus_test = "quarkus_test", _quarkus_test_checkpoint = "quarkus_test_checkpoint")
+load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_test_impl.bzl", _quarkus_integration_test = "quarkus_integration_test", _quarkus_test = "quarkus_test", _quarkus_test_checkpoint = "quarkus_test_checkpoint", _quarkus_test_classes_directory = "quarkus_test_classes_directory")
 load("@com_clementguillot_rules_quarkus//quarkus/private:versions.bzl", "DEFAULT_NATIVE_BUILDER_IMAGE")
 load("@rules_java//java:java_library.bzl", "java_library")
 
@@ -499,8 +500,12 @@ _TEST_INFRASTRUCTURE_DEPS = [
 _DEFAULT_BUILDER_IMAGE = DEFAULT_NATIVE_BUILDER_IMAGE
 
 # The test checkpoint a suite's quarkus_test targets restore (`checkpoint`): an action running a
-# quarkus_test whose application has started, checkpointed with its Dev Services' state.
+# quarkus_test that has loaded every class of the suite and augmented their applications.
 quarkus_test_checkpoint = _quarkus_test_checkpoint
+
+# One class directory of a suite's test libraries, the test classes directory of each of its
+# quarkus_test targets (`test_classes_directory`).
+quarkus_test_classes_directory = _quarkus_test_classes_directory
 
 def _declare_quarkus_codegen(name, srcs, deps, exports, runtime_deps, resources, source_roots, mode,
                              build_properties, resource_strip_prefix, application_name,
@@ -808,8 +813,7 @@ def quarkus_test(name, srcs = None, deps = None, test_packages = None, test_clas
         kwargs,
     )
 
-    prepared.kwargs["test_mode_runtime"] = "@rules_quarkus//testing:test_mode_runtime"
-    prepared.kwargs["core_deployment_deps"] = _CORE_DEPLOYMENT_DEPS
+    prepared.kwargs["test_jvm_entry_point"] = "@rules_quarkus//testing:test_jvm_entry_point"
     execution_properties = dict(prepared.kwargs.get("exec_properties", {{}}))
     # The test JVM mounts its runfiles and runtime directory at fixed paths and runs the Dev
     # Services' containers: a Firecracker VM, as root.
@@ -1382,7 +1386,7 @@ def _rules_quarkus_repo_impl(rctx):
     if rctx.os.environ.get("REPIN") != "1":
         _materialize_locked_maven_graph(rctx)
     _write_platform_catalog(rctx)
-    _write_test_mode_runtime_build(rctx)
+    _write_test_jvm_entry_point_build(rctx)
 
     rctx.file("BUILD.bazel", content = """\
 package(default_visibility = ["//visibility:public"])

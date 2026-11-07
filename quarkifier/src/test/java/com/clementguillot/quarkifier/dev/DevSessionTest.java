@@ -8,7 +8,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.clementguillot.quarkifier.devhook.GenerationSwitch;
 import com.clementguillot.quarkifier.file.VirtualThreadFileOperations;
 import com.clementguillot.quarkifier.model.transport.BazelApplicationModel;
-import com.clementguillot.quarkifier.model.transport.DevModuleDeclaration;
 import io.quarkus.dev.spi.HotReplacementSetup;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -392,51 +391,6 @@ class DevSessionTest {
             new DevSession.Module(secondTests.toString(), "test-classes", secondTests.toRealPath()),
             new DevSession.Module(fixture.toString(), "002-fixture", fixture.toRealPath())),
         testModules);
-  }
-
-  @Test
-  void selectTestClassOutputs_keepsTheTestTargetsHoldingTheSelectedClasses() throws Exception {
-    Path app = bazelDirectory("app", "a");
-    Path firstTests = bazelDirectory("first-tests", "d");
-    Files.writeString(firstTests.resolve("my/FirstTest.class"), "first");
-    Path secondTests = bazelDirectory("second-tests", "e");
-    Files.writeString(secondTests.resolve("my/SecondTest.class"), "second");
-    var suite =
-        testModel(
-            List.of(applicationNode(app)), List.of(firstTests.toString(), secondTests.toString()));
-
-    var selected = DevSession.selectTestClassOutputs(suite, List.of("my.SecondTest"), Map.of());
-
-    assertEquals(
-        List.of(new DevSession.Module(secondTests.toString(), "test-classes", secondTests.toRealPath())),
-        DevSession.testModules(selected, DevSession.modules(selected, Map.of()), Map.of()));
-  }
-
-  @Test
-  void withTestClassOutputs_narrowsTheTestSourcesToTheSessionPlansTestClasses() throws Exception {
-    Path app = bazelDirectory("app", "a");
-    var suite =
-        testModel(
-            List.of(applicationNode(app)), List.of("bazel-out/first-tests", "bazel-out/second-tests"));
-
-    var narrowed = DevSession.withTestClassOutputs(suite, List.of("bazel-out/second-tests"));
-
-    assertEquals(
-        List.of(new DevModuleDeclaration("bazel-out/second-tests", DevSession.TEST_CLASSES)),
-        DevSession.sessionModuleDeclarations(narrowed, narrowed).stream()
-            .filter(module -> DevSession.TEST_CLASSES.equals(module.name()))
-            .toList());
-  }
-
-  @Test
-  void selectTestClassOutputs_failsForAClassNoTestTargetHolds() throws Exception {
-    Path app = bazelDirectory("app", "a");
-    Path tests = bazelDirectory("tests", "d");
-    var suite = testModel(List.of(applicationNode(app)), List.of(tests.toString()));
-
-    assertThrows(
-        java.io.IOException.class,
-        () -> DevSession.selectTestClassOutputs(suite, List.of("my.MissingTest"), Map.of()));
   }
 
   /** The application node of a TEST model, whose classes are in {@code app}. */

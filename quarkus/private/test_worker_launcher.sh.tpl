@@ -8,7 +8,7 @@ WORKSPACE_DIR="${RUNFILES_DIR}/%{workspace}"
 JAVA="${WORKSPACE_DIR}/%{java_home}/bin/java"
 TOOL_JAR="${WORKSPACE_DIR}/%{tool_jar}"
 BSDTAR="${WORKSPACE_DIR}/%{bsdtar}"
-RUNTIME_MAIN=com.clementguillot.quarkifier.testing.runtime.TestModeRuntimeMain
+TEST_JVM_MAIN=com.clementguillot.quarkifier.testing.runtime.TestJvmEntryPoint
 
 # The test JVM reads everything at fixed paths, the same in the test checkpoint action and in each
 # test action restoring its checkpoint: the JDK's checkpoint engine reopens the files the JVM held
@@ -18,13 +18,13 @@ TEST_JVM_ROOT=/tmp/rules-quarkus
 RUNTIME_RUNFILES_DIR="$TEST_JVM_ROOT/runfiles"
 RUNTIME_WORKSPACE_DIR="$RUNTIME_RUNFILES_DIR/%{workspace}"
 RUNTIME_JAVA="$RUNTIME_WORKSPACE_DIR/%{java_home}/bin/java"
-# The session Quarkus test mode runs and the jar the JVM starts from.
+# The JVM's application model, its class path and its working directory, the project Quarkus
+# writes below; the JVM's temporary files, which Quarkus writes while it augments, are here too, so
+# the checkpoint holds them.
 RUNTIME_DIR="$TEST_JVM_ROOT/runtime"
+RUNTIME_TMPDIR="$RUNTIME_DIR/tmp"
 # The JDK's checkpoint image.
 CHECKPOINT_IMAGE_DIR="$TEST_JVM_ROOT/checkpoint"
-# The tests' classes: empty in the checkpoint action, and the action's own test library's class
-# directory, bind-mounted, in a test action, so Quarkus's test discovery finds only its classes.
-TEST_CLASSES_DIR="$TEST_JVM_ROOT/test-classes"
 TEST_JVM_TMPDIR="$TEST_JVM_ROOT/tmp"
 TEST_JVM_OUTPUTS_DIR="$TEST_JVM_ROOT/outputs"
 TEST_JVM_LOG="$TEST_JVM_ROOT/test-jvm.log"
@@ -46,11 +46,6 @@ if [ -z "${TEST_TMPDIR:-}" ]; then
   echo "ERROR: TEST_TMPDIR is not set; Quarkus tests run through 'bazel test'" >&2
   exit 1
 fi
-TEST_CLASS_DIRECTORY="%{test_class_directory}"
-if [ "$LAUNCH_MODE" != checkpoint ] && [ -z "$TEST_CLASS_DIRECTORY" ]; then
-  echo "ERROR: this quarkus_test has several deps and no test_class_library naming the one compiling its test_classes" >&2
-  exit 1
-fi
 
 # UTC with milliseconds, as the Quarkus log and the snapshotter's log time their own lines.
 log_launcher_phase() {
@@ -62,37 +57,32 @@ if ! awk -v root="$TEST_JVM_ROOT" '$2 == root && $3 == "ramfs" {found = 1} END {
   mount -t ramfs ramfs "$TEST_JVM_ROOT"
 fi
 mkdir -p "$TEST_TMPDIR"
-# A recycled VM still holds the previous action's directories.
-for previous_mount in "$TEST_CLASSES_DIR" "$RUNTIME_RUNFILES_DIR"; do
-  if mountpoint -q "$previous_mount"; then
-    umount --lazy "$previous_mount"
-  fi
-done
-rm -rf "$RUNTIME_DIR" "$CHECKPOINT_IMAGE_DIR" "$TEST_CLASSES_DIR" "$TEST_JVM_TMPDIR" "$TEST_JVM_OUTPUTS_DIR" "$TEST_JVM_LOG"
-mkdir -p "$RUNTIME_RUNFILES_DIR" "$RUNTIME_DIR" "$TEST_CLASSES_DIR" "$TEST_JVM_TMPDIR" "$TEST_JVM_OUTPUTS_DIR"
-mount --bind "$RUNFILES_DIR" "$RUNTIME_RUNFILES_DIR"
-if [ "$LAUNCH_MODE" != checkpoint ]; then
-  mount --bind "$WORKSPACE_DIR/$TEST_CLASS_DIRECTORY" "$TEST_CLASSES_DIR"
+# A recycled VM still holds the previous action's runfiles mount.
+if mountpoint -q "$RUNTIME_RUNFILES_DIR"; then
+  umount --lazy "$RUNTIME_RUNFILES_DIR"
 fi
+rm -rf "$RUNTIME_DIR" "$CHECKPOINT_IMAGE_DIR" "$TEST_JVM_TMPDIR" "$TEST_JVM_OUTPUTS_DIR" "$TEST_JVM_LOG"
+mkdir -p "$RUNTIME_RUNFILES_DIR" "$TEST_JVM_TMPDIR" "$TEST_JVM_OUTPUTS_DIR"
+mount --bind "$RUNFILES_DIR" "$RUNTIME_RUNFILES_DIR"
 log_launcher_phase "$LAUNCH_MODE; $(nproc) processors; runfiles $RUNFILES_DIR mounted at $RUNTIME_RUNFILES_DIR"
-release_action_mounts() {
+release_runfiles_mount() {
   local status=$?
-  if mountpoint -q "$TEST_CLASSES_DIR"; then
-    umount "$TEST_CLASSES_DIR"
-  fi
   umount "$RUNTIME_RUNFILES_DIR"
   exit "$status"
 }
-trap release_action_mounts EXIT
+trap release_runfiles_mount EXIT
 
 # The test JVM, in the background so the TERM trap runs while it is waited for, its output in its
-# log. Its environment is the action's, with the runfiles where the JVM reads them.
+# log. Its environment is the action's, with the runfiles where the JVM reads them, and Bazel's test
+# environment: the checkpoint action is a build action, which Bazel gives none, and the JVM
+# augments the suite's applications there, reading their configuration.
 launch_test_jvm() {
   (
-    cd "$RUNTIME_DIR"
+    cd "$RUNTIME_DIR/project"
     export RUNFILES_DIR="$RUNTIME_RUNFILES_DIR"
     export JAVA_RUNFILES="$RUNFILES_DIR"
     export TEST_SRCDIR="$RUNFILES_DIR"
+    export TEST_WORKSPACE="%{workspace}"
     export TEST_TMPDIR="$TEST_JVM_TMPDIR"
     export TEST_UNDECLARED_OUTPUTS_DIR="$TEST_JVM_OUTPUTS_DIR"
     unset RUNFILES_MANIFEST_FILE TEST_UNDECLARED_OUTPUTS_ANNOTATIONS_DIR XML_OUTPUT_FILE
@@ -119,57 +109,59 @@ await_test_jvm() {
   trap - TERM
 }
 
-# Writes the session Quarkus test mode runs, and the jar the JVM starts from, into the runtime
-# directory: the Quarkifier reads this action's application model and dev modules.
-prepare_test_mode_session() {
+# Writes the test JVM's application model, its class path argument file and its project into the
+# runtime directory: the Quarkifier reads this action's application model and class path.
+prepare_test_jvm() {
   local artifact_paths
   artifact_paths=$(mktemp "$TEST_TMPDIR/artifact-paths.XXXXXX")
   CP_PREFIX="${WORKSPACE_DIR}/" awk \
     'BEGIN{FS="\t"; OFS=FS; p=ENVIRON["CP_PREFIX"]} NF==2 {$2=p $2; print}' \
     <"${WORKSPACE_DIR}/%{artifact_paths_file}" >"$artifact_paths"
-  log_launcher_phase "preparing the session and runtime jar"
+  mkdir -p "$RUNTIME_TMPDIR"
+  log_launcher_phase "preparing the test JVM's application model and class path"
   # The Quarkifier's file operations use StructuredTaskScope, a preview API in Java 27.
   "$JAVA" --enable-preview -XX:+UseCompactObjectHeaders -Djava.util.logging.manager=org.jboss.logmanager.LogManager \
     -jar "$TOOL_JAR" test-runtime \
     --runtime-dir "$RUNTIME_DIR" \
     --application-model "${WORKSPACE_DIR}/%{model_file}" \
-    --test-classes %{test_selection} \
     --artifact-paths-file "$artifact_paths" \
     --action-runfiles "$RUNFILES_DIR" \
     --runtime-runfiles "$RUNTIME_RUNFILES_DIR" \
-    --app-name "%{app_name}" \
-    --build-properties-file "${WORKSPACE_DIR}/%{build_properties_file}" \
-    --core-deployment-class-path-file "${WORKSPACE_DIR}/%{core_deployment_class_path}" \
-    --test-classes-dir "$TEST_CLASSES_DIR" \
-    --request-output "$RUNTIME_DIR/session-request.properties" \
-    --runtime-jar-output "$RUNTIME_DIR/test-mode-runtime.jar" \
-    --test-mode-runtime-jar "$RUNTIME_WORKSPACE_DIR/%{test_mode_runtime_jar}" \
-    --test-mode-runtime-main-class "$RUNTIME_MAIN"
+    --runtime-workspace "$RUNTIME_WORKSPACE_DIR" \
+    --class-path-file "${WORKSPACE_DIR}/%{class_path_file}" \
+    --test-classes-dir "$RUNTIME_WORKSPACE_DIR/%{test_classes_directory}" \
+    --test-jvm-entry-point-jar "$RUNTIME_WORKSPACE_DIR/%{test_jvm_entry_point_jar}" \
+    --java-arguments-output "$RUNTIME_DIR/test-jvm-arguments"
 }
 
+export QUARKUS_TEST_FAIL_FAST=%{fail_fast}
+export QUARKUS_TEST_FAIL_IF_NO_TESTS=%{fail_if_no_tests}
 case "$LAUNCH_MODE" in
   checkpoint)
-    prepare_test_mode_session
-    # Test mode starts without running a test, pauses continuous testing and checkpoints the idle
-    # JVM, which then exits. The JVM's flags are the runtime's own, the declared build properties
-    # and the test's (quarkus_test_impl.bzl's _TEST_RUNTIME_JVM_FLAGS), which the checkpoint keeps.
-    # Generic CPU features let a test action on another executor's CPU restore it.
-    launch_test_jvm %{runtime_jvm_flags} \
+    prepare_test_jvm
+    # The JVM discovers the suite's every class, loading them and augmenting their applications,
+    # and checkpoints, then exits. The JVM's flags are its own, the declared build properties and
+    # the test's (quarkus_test_impl.bzl's _TEST_JVM_FLAGS), which the checkpoint keeps. Generic CPU
+    # features let a test action on another executor's CPU restore it.
+    launch_test_jvm %{test_jvm_flags} \
+      -Djava.io.tmpdir="$RUNTIME_TMPDIR" \
       -XX:CRaCEngine=warp \
       -XX:CRaCCheckpointTo="$CHECKPOINT_IMAGE_DIR" \
       -XX:CPUFeatures=generic \
       -Djdk.crac.resource-policies="$RUNTIME_WORKSPACE_DIR/%{resource_policies}" \
       -Djdk.crac.collect-fd-stacktraces=true \
-      -jar "$RUNTIME_DIR/test-mode-runtime.jar" checkpoint "$RUNTIME_DIR/session-request.properties"
-    log_launcher_phase "test JVM pid=$test_jvm_pid starting test mode to checkpoint it"
+      "@$RUNTIME_DIR/test-jvm-arguments" "$TEST_JVM_MAIN" checkpoint %{test_selection}
+    log_launcher_phase "test JVM pid=$test_jvm_pid augmenting the suite's applications to checkpoint them"
     await_test_jvm
     cat "$TEST_JVM_LOG"
     if [ ! -d "$CHECKPOINT_IMAGE_DIR" ] || [ -z "$(ls -A "$CHECKPOINT_IMAGE_DIR")" ]; then
       echo "ERROR: the test JVM exited with $test_jvm_status without checkpointing" >&2
       exit 1
     fi
-    # The checkpoint is one file, the action's output: the image and the runtime directory.
-    "$BSDTAR" --zstd -cf "$CHECKPOINT_OUTPUT" -C "$TEST_JVM_ROOT" checkpoint runtime
+    # The checkpoint is one file, the action's output: the image and the runtime directory, zstd
+    # level 3 on a compression thread per online CPU (libarchive's zstd:threads=0).
+    "$BSDTAR" --zstd --options zstd:compression-level=3,zstd:threads=0 \
+      -cf "$CHECKPOINT_OUTPUT" -C "$TEST_JVM_ROOT" checkpoint runtime
     log_launcher_phase "test JVM checkpointed: $(du -sh "$CHECKPOINT_IMAGE_DIR" | cut -f1) image, $(du -sh "$RUNTIME_DIR" | cut -f1) runtime directory, $(du -sh "$CHECKPOINT_OUTPUT" | cut -f1) compressed"
     exit 0
     ;;
@@ -180,16 +172,16 @@ case "$LAUNCH_MODE" in
     export QUARKUS_TEST_SELECTION=%{test_selection}
     export QUARKUS_TEST_REPORTS_DIR="$REPORTS_DIR"
     launch_test_jvm -XX:CRaCRestoreFrom="$CHECKPOINT_IMAGE_DIR"
-    log_launcher_phase "test JVM pid=$test_jvm_pid restoring idle test mode"
+    log_launcher_phase "test JVM pid=$test_jvm_pid restoring the suite's augmented applications"
     ;;
   start)
-    prepare_test_mode_session
+    prepare_test_jvm
     REPORTS_DIR=$(mktemp -d "$TEST_TMPDIR/junit-reports.XXXXXX")
-    export QUARKUS_TEST_SELECTION=%{test_selection}
     export QUARKUS_TEST_REPORTS_DIR="$REPORTS_DIR"
-    launch_test_jvm %{runtime_jvm_flags} \
-      -jar "$RUNTIME_DIR/test-mode-runtime.jar" run "$RUNTIME_DIR/session-request.properties"
-    log_launcher_phase "test JVM pid=$test_jvm_pid starting test mode"
+    launch_test_jvm %{test_jvm_flags} \
+      -Djava.io.tmpdir="$RUNTIME_TMPDIR" \
+      "@$RUNTIME_DIR/test-jvm-arguments" "$TEST_JVM_MAIN" run %{test_selection}
+    log_launcher_phase "test JVM pid=$test_jvm_pid starting"
     ;;
 esac
 

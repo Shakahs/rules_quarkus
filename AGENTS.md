@@ -42,7 +42,7 @@ Then read the feature document matching the area being changed:
 - `docs/extensions.md` for local extension runtime/deployment modules and
   publishing.
 - `docs/native-image.md` for host or container native compilation.
-- `docs/test-checkpoint.md` for `quarkus_test`'s test-mode JVM, the
+- `docs/test-checkpoint.md` for `quarkus_test`'s JUnit Platform test JVM, the
   `quarkus_test_checkpoint` action and restoring its Warp checkpoint.
 - `docs/getting-started.md` for the public API and consumer-facing behavior.
 
