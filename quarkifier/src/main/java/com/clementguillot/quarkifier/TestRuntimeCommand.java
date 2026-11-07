@@ -84,6 +84,14 @@ public final class TestRuntimeCommand implements Callable<Integer> {
   private Path coreDeploymentClassPathFile;
 
   @Option(
+      names = "--test-classes-dir",
+      required = true,
+      description =
+          "The directory the test JVM reads the tests' classes from, which each action mounts with"
+              + " its own test target's classes.")
+  private Path testClassesDirectory;
+
+  @Option(
       names = "--request-output",
       required = true,
       description = "Where the request properties naming the session are written.")
@@ -136,7 +144,8 @@ public final class TestRuntimeCommand implements Callable<Integer> {
             runtimeRunfiles,
             applicationName,
             buildProperties,
-            coreDeploymentClassPath),
+            coreDeploymentClassPath,
+            testClassesDirectory),
         requestOutput,
         new TestRuntimeSession.RuntimeJarOutput(
             testModeRuntimeJar, testModeRuntimeMainClass, runtimeJarOutput));

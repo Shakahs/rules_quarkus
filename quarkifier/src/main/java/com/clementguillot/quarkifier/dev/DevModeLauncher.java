@@ -556,11 +556,25 @@ public final class DevModeLauncher {
     /** The continuous tests of {@code testModel}, run in {@code session} beside {@code appModel}. */
     static ContinuousTests inSession(
         DevSession session, ApplicationModel appModel, ApplicationModel testModel) {
+      return readingTestClasses(
+          session.testTrigger(), session.testClasses(), session.noClasses(), appModel, testModel);
+    }
+
+    /**
+     * The continuous tests of {@code testModel} beside {@code appModel}, their classes read from
+     * {@code classes}.
+     */
+    static ContinuousTests readingTestClasses(
+        Path trigger,
+        Path classes,
+        Path noClasses,
+        ApplicationModel appModel,
+        ApplicationModel testModel) {
       var devModules = new HashSet<>(appModel.getReloadableWorkspaceDependencies());
       return new ContinuousTests(
-          session.testTrigger(),
-          session.testClasses(),
-          session.noClasses(),
+          trigger,
+          classes,
+          noClasses,
           reloadableWorkspaceDependencies(testModel).stream()
               .filter(dependency -> !devModules.contains(dependency.getKey()))
               .toList());

@@ -25,12 +25,6 @@ import java.util.Optional;
  */
 final class QuarkusTestModeRuntime {
 
-  /**
-   * The system property naming the session directory to the session's {@code GenerationSwitch}
-   * ({@code GenerationSwitch.SESSION_PROPERTY}).
-   */
-  private static final String SESSION_PROPERTY = "rules_quarkus.dev.session";
-
   /** The selection {@code quarkus:test -Dtest} passes to test mode's first run (DevMojo). */
   private static final String SPECIFIC_SELECTION_PROPERTY =
       "quarkus-internal.test.specific-selection";
@@ -42,17 +36,16 @@ final class QuarkusTestModeRuntime {
   private ClassLoader augmentationClassLoader;
 
   /**
-   * Starts test mode for {@code session}, with {@code firstRunSelection} as its first run's tests,
-   * and returns that run's results once it has completed.
+   * Starts test mode, with {@code firstRunSelection} as its first run's tests, and returns that
+   * run's results once it has completed.
    *
-   * @param session the session directory
    * @param applicationModel the session's serialized application model
    * @param contextFile the session's serialized test-mode context
    * @param firstRunSelection test classes, comma-separated, as Quarkus's test selection takes them
    * @throws Exception if test mode does not start or stops during its first run
    */
   TestRunResultsInterface start(
-      Path session, Path applicationModel, Path contextFile, String firstRunSelection)
+      Path applicationModel, Path contextFile, String firstRunSelection)
       throws Exception {
     DevModeContext context;
     try (var in = new ObjectInputStream(Files.newInputStream(contextFile))) {
@@ -62,7 +55,6 @@ final class QuarkusTestModeRuntime {
     // test mode bootstraps the test model as its application model.
     System.setProperty(BootstrapConstants.SERIALIZED_APP_MODEL, applicationModel.toString());
     System.setProperty(BootstrapConstants.SERIALIZED_TEST_APP_MODEL, applicationModel.toString());
-    System.setProperty(SESSION_PROPERTY, session.toString());
     // The prefix runSpecificTestSynchronously gives a project without Gradle build files.
     System.setProperty(SPECIFIC_SELECTION_PROPERTY, "maven:" + firstRunSelection);
     DevModeMain testMode = new DevModeMain(context);

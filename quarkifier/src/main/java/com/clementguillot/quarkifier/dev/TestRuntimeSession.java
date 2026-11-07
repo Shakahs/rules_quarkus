@@ -36,16 +36,15 @@ import java.util.stream.Stream;
  *
  * <p>The session is upstream's test mode ({@code quarkus:test}, {@link
  * DevModeLauncher#buildTestModeContext}). Its dev modules are the action's workspace class
- * directories — the application's, every reloadable workspace dependency's, and the test classes of
- * the test targets holding the action's classes ({@link DevSession}) — copied into the session's
- * first generation. Everything else the model names, the external artifacts above all, the JVM
- * reads from the action's runfiles where the launcher mounts them, at the same path in every
- * action, so a JVM checkpointed in one action reads the same paths when another restores it.
+ * directories — the application's and every reloadable workspace dependency's — and, like every
+ * other artifact the model names, the JVM reads them from the action's runfiles where the launcher
+ * mounts them, at the same path in every action, so a JVM checkpointed in one action reads the same
+ * paths when another restores it. Nothing is copied: the test JVM never reloads, so it runs from
+ * no dev session generation. The tests' classes are read from a fixed directory, which the action
+ * building a suite's checkpoint leaves empty and each test action mounts with its own test target's
+ * classes, so test discovery finds only that action's classes.
  */
 public final class TestRuntimeSession {
-
-  /** The request property naming the session directory. */
-  public static final String SESSION = "session";
 
   /** The request property naming the session's serialized application model. */
   public static final String APPLICATION_MODEL = "application-model";
@@ -71,6 +70,8 @@ public final class TestRuntimeSession {
    * @param buildProperties the declared test build properties
    * @param coreDeploymentClassPath the core deployment jars, where the test JVM reads them, in class
    *     path order
+   * @param testClassesDirectory the directory the test JVM reads the tests' classes from: each
+   *     action mounts its own test target's classes there, so the session holds none of them
    */
   public record ActionInputs(
       Path runtimeDirectory,
@@ -81,7 +82,8 @@ public final class TestRuntimeSession {
       Path runtimeRunfiles,
       String applicationName,
       Map<String, String> buildProperties,
-      List<Path> coreDeploymentClassPath) {
+      List<Path> coreDeploymentClassPath,
+      Path testClassesDirectory) {
 
     // The session's subtasks read the inputs at once, so none of them can change.
     public ActionInputs {
@@ -157,32 +159,43 @@ public final class TestRuntimeSession {
         DevSession.selectTestClassOutputs(
             actionModel, inputs.testClasses(), inputs.actionArtifactPaths());
     List<DevModuleDeclaration> declarations = DevSession.sessionModuleDeclarations(model, model);
-    List<DevSession.Module> modules =
-        DevSession.resolveModules(
+    // Every dev module is read where the test JVM reads the action's runfiles, and the tests'
+    // classes from the test classes directory, which each action mounts with its own test
+    // target's classes. Nothing is copied: the test JVM never reloads, so it needs no generations.
+    Map<String, Path> moduleDirectories =
+        runtimeDevModuleDirectories(
             declarations,
-            runtimeDevModuleDirectories(
-                declarations,
-                inputs.actionArtifactPaths(),
-                inputs.actionRunfiles(),
-                inputs.runtimeRunfiles()));
-    Map<String, Path> artifacts = runtimeArtifactPaths(inputs, model, modules);
+            inputs.actionArtifactPaths(),
+            inputs.actionRunfiles(),
+            inputs.runtimeRunfiles());
+    Map<String, Path> classPaths = new HashMap<>();
+    for (DevModuleDeclaration declaration : declarations) {
+      classPaths.put(
+          declaration.modelPath(),
+          DevSession.TEST_CLASSES.equals(declaration.name())
+              ? inputs.testClassesDirectory()
+              : moduleDirectories.get(declaration.modelPath()));
+    }
+    Map<String, Path> artifacts = runtimeArtifactPaths(inputs, model, classPaths.keySet());
 
     // AppMakerHelper and the Web Bundler write below the project's target directory, so the
-    // project is a writable Maven-layout directory of the session's own.
+    // project is a writable Maven-layout directory of the session's own. Its test source directory
+    // holds no source, so Quarkus compiles nothing; a module only the tests reach declares the
+    // empty main classes directory.
     Path sessionRoot = inputs.runtimeDirectory().resolve(SESSION_DIRECTORY);
     Path project = sessionRoot.resolve(PROJECT);
-    logPreparationPhase("copying the dev modules into the session's first generation");
-    DevSession session = DevSession.start(sessionRoot, modules, true, Map.of());
+    Path testSources = project.resolve("src/test/java");
+    Path noClasses = project.resolve("target/no-classes");
     Files.createDirectories(project.resolve("src/main"));
-    Files.createDirectories(project.resolve("target"));
+    Files.createDirectories(testSources);
+    Files.createDirectories(noClasses);
 
     logPreparationPhase("building the session's application model");
     ApplicationModel testModel =
         ExplicitApplicationModelBuilder.build(
             model,
             artifacts,
-            new ExplicitApplicationModelBuilder.DevSessionPaths(
-                session.classPaths(), session.writeHookJar()));
+            new ExplicitApplicationModelBuilder.DevSessionPaths(classPaths, null));
     Path serializedModel = sessionRoot.resolve("application-model.json");
     Path serializedContext = sessionRoot.resolve("dev-mode-context.dat");
     // The model, the test-mode context and the runtime jar are written at once.
@@ -202,7 +215,12 @@ public final class TestRuntimeSession {
                     project,
                     testModeBuildProperties(inputs.buildProperties()),
                     testModel,
-                    DevModeLauncher.ContinuousTests.inSession(session, testModel, testModel));
+                    DevModeLauncher.ContinuousTests.readingTestClasses(
+                        testSources,
+                        inputs.testClassesDirectory(),
+                        noClasses,
+                        testModel,
+                        testModel));
             try (var out = new ObjectOutputStream(Files.newOutputStream(serializedContext))) {
               out.writeObject(context);
             }
@@ -220,7 +238,6 @@ public final class TestRuntimeSession {
     }
 
     var request = new Properties();
-    request.setProperty(SESSION, sessionRoot.toString());
     request.setProperty(APPLICATION_MODEL, serializedModel.toString());
     request.setProperty(DEV_MODE_CONTEXT, serializedContext.toString());
     try (OutputStream out = Files.newOutputStream(requestOutput)) {
@@ -247,10 +264,8 @@ public final class TestRuntimeSession {
    * directories; the model does not cover those.
    */
   private static Map<String, Path> runtimeArtifactPaths(
-      ActionInputs inputs, BazelApplicationModel model, List<DevSession.Module> modules)
+      ActionInputs inputs, BazelApplicationModel model, Set<String> modulePaths)
       throws IOException {
-    Set<String> modulePaths =
-        modules.stream().map(DevSession.Module::modelPath).collect(Collectors.toSet());
     Path actionRunfiles = inputs.actionRunfiles().toAbsolutePath().normalize();
     var result = new LinkedHashMap<String, Path>();
     for (String modelPath :

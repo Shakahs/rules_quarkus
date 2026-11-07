@@ -60,16 +60,15 @@ public final class TestModeRuntimeMain {
     try (InputStream in = Files.newInputStream(Path.of(arguments[1]))) {
       sessionRequest.load(in);
     }
-    Path session = Path.of(required(sessionRequest, "session"));
     Path applicationModel = Path.of(required(sessionRequest, "application-model"));
     Path context = Path.of(required(sessionRequest, "dev-mode-context"));
     var runtime = new QuarkusTestModeRuntime();
     TestRunResultsInterface results =
         switch (arguments[0]) {
           case "run" -> timePhase("test mode's start and test run",
-              () -> runtime.start(session, applicationModel, context, requiredVariable(SELECTION_VARIABLE)));
+              () -> runtime.start(applicationModel, context, requiredVariable(SELECTION_VARIABLE)));
           case "checkpoint" -> {
-            timePhase("test mode's start", () -> runtime.start(session, applicationModel, context, NO_TEST_CLASS));
+            timePhase("test mode's start", () -> runtime.start(applicationModel, context, NO_TEST_CLASS));
             runtime.pauseContinuousTesting();
             logEvent("checkpointing the idle test JVM");
             org.crac.Core.checkpointRestore();

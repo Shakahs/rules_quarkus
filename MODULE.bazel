@@ -14,6 +14,9 @@ bazel_dep(name = "bazel_lib", version = "3.7.2")
 bazel_dep(name = "rules_pkg", version = "1.3.0")
 bazel_dep(name = "rules_img", version = "0.3.24")
 
+# bsdtar, which writes a Quarkus test checkpoint as one zstd-compressed tar and reads it back.
+bazel_dep(name = "tar.bzl", version = "0.10.4")
+
 http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 
 http_archive(
