@@ -419,13 +419,14 @@ load("@rules_java//java:java_library.bzl", "java_library")
 load("@rules_java//java:java_single_jar.bzl", "java_single_jar")
 package(default_visibility = ["//visibility:public"])
 # The test JVM runs the entry point on the test's class path, which provides the JUnit Platform
-# launcher and reporting (the test infrastructure) and the CRaC API (quarkus-core's); the entry
-# point's jar must not carry a second copy of them.
+# launcher and reporting and JUnit Jupiter (the test infrastructure) and the CRaC API
+# (quarkus-core's); the entry point's jar must not carry a second copy of them.
 java_library(
     name = "test_jvm_api",
     neverlink = True,
     exports = [
         "@maven//:org_crac_crac",
+        "@maven//:org_junit_jupiter_junit_jupiter_api",
         "@maven//:org_junit_platform_junit_platform_console_standalone",
         "@maven//:org_junit_platform_junit_platform_launcher",
     ],
@@ -433,7 +434,8 @@ java_library(
 java_library(
     name = "test_jvm_entry_point_classes",
     testonly = True,
-    srcs = ["@com_clementguillot_rules_quarkus//quarkus/testing/runtime:TestJvmEntryPoint.java"],
+    srcs = ["@com_clementguillot_rules_quarkus//quarkus/testing/runtime:test_jvm_entry_point_sources"],
+    resources = ["@com_clementguillot_rules_quarkus//quarkus/testing/runtime:test_jvm_entry_point_resources"],
     deps = [":test_jvm_api"],
 )
 java_single_jar(

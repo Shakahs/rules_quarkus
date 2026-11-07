@@ -13,6 +13,14 @@ path: /tmp/rules-quarkus/**
 action: ignore
 warn: false
 ---
+# The files Quarkus opens below its project's target directory by a path relative to the JVM's
+# working directory, /tmp/rules-quarkus/runtime/project, such as its log file (target/quarkus.log):
+# the same files as above, recorded by the path they were opened by.
+type: file
+path: target/**
+action: ignore
+warn: false
+---
 # A socket the JVM holds open through the JDK is closed for the checkpoint.
 type: socket
 action: close

@@ -28,6 +28,9 @@ CHECKPOINT_IMAGE_DIR="$TEST_JVM_ROOT/checkpoint"
 TEST_JVM_TMPDIR="$TEST_JVM_ROOT/tmp"
 TEST_JVM_OUTPUTS_DIR="$TEST_JVM_ROOT/outputs"
 TEST_JVM_LOG="$TEST_JVM_ROOT/test-jvm.log"
+# The JVM's JUnit XML reports. The checkpointed JVM's report listener holds this path, and writes
+# the restoring action's reports there.
+REPORTS_DIR="$TEST_JVM_ROOT/reports"
 
 # The checkpoint action names its output file; a test with a checkpoint restores it from its
 # inputs; any other test starts its JVM.
@@ -61,8 +64,8 @@ mkdir -p "$TEST_TMPDIR"
 if mountpoint -q "$RUNTIME_RUNFILES_DIR"; then
   umount --lazy "$RUNTIME_RUNFILES_DIR"
 fi
-rm -rf "$RUNTIME_DIR" "$CHECKPOINT_IMAGE_DIR" "$TEST_JVM_TMPDIR" "$TEST_JVM_OUTPUTS_DIR" "$TEST_JVM_LOG"
-mkdir -p "$RUNTIME_RUNFILES_DIR" "$TEST_JVM_TMPDIR" "$TEST_JVM_OUTPUTS_DIR"
+rm -rf "$RUNTIME_DIR" "$CHECKPOINT_IMAGE_DIR" "$TEST_JVM_TMPDIR" "$TEST_JVM_OUTPUTS_DIR" "$TEST_JVM_LOG" "$REPORTS_DIR"
+mkdir -p "$RUNTIME_RUNFILES_DIR" "$TEST_JVM_TMPDIR" "$TEST_JVM_OUTPUTS_DIR" "$REPORTS_DIR"
 mount --bind "$RUNFILES_DIR" "$RUNTIME_RUNFILES_DIR"
 log_launcher_phase "$LAUNCH_MODE; $(nproc) processors; runfiles $RUNFILES_DIR mounted at $RUNTIME_RUNFILES_DIR"
 release_runfiles_mount() {
@@ -89,15 +92,19 @@ launch_test_jvm() {
     exec "$RUNTIME_JAVA" "$@"
   ) </dev/null >>"$TEST_JVM_LOG" 2>&1 &
   test_jvm_pid=$!
+  # The log reaches the action's output as the JVM writes it, so an action killed at its timeout,
+  # which a Firecracker executor does without a signal, keeps everything the JVM logged until then.
+  # tail reads the log to its end once the JVM has exited, and then exits.
+  tail --pid="$test_jvm_pid" -n +1 -F "$TEST_JVM_LOG" 2>/dev/null &
+  test_jvm_log_stream_pid=$!
 }
-# An action that outlives its timeout is sent SIGTERM before it is killed: have the JVM print its
-# threads, and show its log.
+# An action sent SIGTERM at its timeout has the JVM print its threads into its log before it is
+# killed.
 print_test_jvm_thread_dump() {
   kill -QUIT "$test_jvm_pid" 2>/dev/null || true
   sleep 2
-  echo "Quarkus test JVM log, with its thread dump:" >&2
-  cat "$TEST_JVM_LOG" >&2
   kill -KILL "$test_jvm_pid" 2>/dev/null || true
+  wait "$test_jvm_log_stream_pid" 2>/dev/null || true
   exit 143
 }
 await_test_jvm() {
@@ -105,6 +112,7 @@ await_test_jvm() {
   set +e
   wait "$test_jvm_pid"
   test_jvm_status=$?
+  wait "$test_jvm_log_stream_pid"
   set -e
   trap - TERM
 }
@@ -134,13 +142,14 @@ prepare_test_jvm() {
     --java-arguments-output "$RUNTIME_DIR/test-jvm-arguments"
 }
 
+export QUARKUS_TEST_REPORTS_DIR="$REPORTS_DIR"
 export QUARKUS_TEST_FAIL_FAST=%{fail_fast}
 export QUARKUS_TEST_FAIL_IF_NO_TESTS=%{fail_if_no_tests}
 case "$LAUNCH_MODE" in
   checkpoint)
     prepare_test_jvm
-    # The JVM discovers the suite's every class, loading them and augmenting their applications,
-    # and checkpoints, then exits. The JVM's flags are its own, the declared build properties and
+    # The JVM runs the suite's warm-up class, which starts its application, and checkpoints before
+    # the next class, then exits (TestJvmEntryPoint). The JVM's flags are its own, the declared build properties and
     # the test's (quarkus_test_impl.bzl's _TEST_JVM_FLAGS), which the checkpoint keeps. Generic CPU
     # features let a test action on another executor's CPU restore it.
     launch_test_jvm %{test_jvm_flags} \
@@ -150,17 +159,30 @@ case "$LAUNCH_MODE" in
       -XX:CPUFeatures=generic \
       -Djdk.crac.resource-policies="$RUNTIME_WORKSPACE_DIR/%{resource_policies}" \
       -Djdk.crac.collect-fd-stacktraces=true \
-      "@$RUNTIME_DIR/test-jvm-arguments" "$TEST_JVM_MAIN" checkpoint %{test_selection}
-    log_launcher_phase "test JVM pid=$test_jvm_pid augmenting the suite's applications to checkpoint them"
+      -Djunit.quarkus.orderer.secondary-orderer=com.clementguillot.quarkifier.testing.runtime.WarmUpClassOrderer \
+      "@$RUNTIME_DIR/test-jvm-arguments" "$TEST_JVM_MAIN" checkpoint "$QUARKUS_TEST_WARM_UP_CLASS" %{test_selection}
+    log_launcher_phase "test JVM pid=$test_jvm_pid running the warm-up class $QUARKUS_TEST_WARM_UP_CLASS to checkpoint after it"
+    # Bazel gives a build action no timeout: past the checkpoint's own, the launcher is sent TERM,
+    # as a test action past its timeout is, and prints the JVM's threads and log.
+    # The deadline takes its sleep down with it when the launcher ends it, and holds none of the
+    # action's output open: the executor waits for that output to close.
+    (
+      trap 'kill "$checkpoint_deadline_sleep_pid" 2>/dev/null; exit 0' TERM
+      sleep "$QUARKUS_TEST_CHECKPOINT_TIMEOUT_SECONDS" &
+      checkpoint_deadline_sleep_pid=$!
+      wait "$checkpoint_deadline_sleep_pid" && kill -TERM $$
+    ) </dev/null >/dev/null 2>&1 &
+    checkpoint_deadline_pid=$!
     await_test_jvm
-    cat "$TEST_JVM_LOG"
+    kill "$checkpoint_deadline_pid" 2>/dev/null || true
     if [ ! -d "$CHECKPOINT_IMAGE_DIR" ] || [ -z "$(ls -A "$CHECKPOINT_IMAGE_DIR")" ]; then
       echo "ERROR: the test JVM exited with $test_jvm_status without checkpointing" >&2
       exit 1
     fi
     # The checkpoint is one file, the action's output: the image and the runtime directory, zstd
-    # level 3 on a compression thread per online CPU (libarchive's zstd:threads=0).
-    "$BSDTAR" --zstd --options zstd:compression-level=3,zstd:threads=0 \
+    # level 3 on a compression thread per online CPU (libarchive's zstd:threads=0), segmented into
+    # independent zstd frames of 8 MB of the tar each (zstd:max-frame-in).
+    "$BSDTAR" --zstd --options zstd:compression-level=3,zstd:threads=0,zstd:max-frame-in=8M \
       -cf "$CHECKPOINT_OUTPUT" -C "$TEST_JVM_ROOT" checkpoint runtime
     log_launcher_phase "test JVM checkpointed: $(du -sh "$CHECKPOINT_IMAGE_DIR" | cut -f1) image, $(du -sh "$RUNTIME_DIR" | cut -f1) runtime directory, $(du -sh "$CHECKPOINT_OUTPUT" | cut -f1) compressed"
     exit 0
@@ -168,16 +190,12 @@ case "$LAUNCH_MODE" in
   restore)
     log_launcher_phase "reading the checkpoint"
     "$BSDTAR" --zstd -xf "$CHECKPOINT_INPUT" -C "$TEST_JVM_ROOT"
-    REPORTS_DIR=$(mktemp -d "$TEST_TMPDIR/junit-reports.XXXXXX")
     export QUARKUS_TEST_SELECTION=%{test_selection}
-    export QUARKUS_TEST_REPORTS_DIR="$REPORTS_DIR"
     launch_test_jvm -XX:CRaCRestoreFrom="$CHECKPOINT_IMAGE_DIR"
-    log_launcher_phase "test JVM pid=$test_jvm_pid restoring the suite's augmented applications"
+    log_launcher_phase "test JVM pid=$test_jvm_pid restoring the suite's started application"
     ;;
   start)
     prepare_test_jvm
-    REPORTS_DIR=$(mktemp -d "$TEST_TMPDIR/junit-reports.XXXXXX")
-    export QUARKUS_TEST_REPORTS_DIR="$REPORTS_DIR"
     launch_test_jvm %{test_jvm_flags} \
       -Djava.io.tmpdir="$RUNTIME_TMPDIR" \
       "@$RUNTIME_DIR/test-jvm-arguments" "$TEST_JVM_MAIN" run %{test_selection}
@@ -186,7 +204,6 @@ case "$LAUNCH_MODE" in
 esac
 
 await_test_jvm
-cat "$TEST_JVM_LOG"
 log_launcher_phase "test JVM exited with $test_jvm_status"
 FINAL_EXIT=$test_jvm_status
 

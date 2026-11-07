@@ -105,14 +105,23 @@ _TEST_JVM_FLAGS = [
     "-Dplatform.quarkus.native.builder-image=" + DEFAULT_NATIVE_BUILDER_IMAGE,
     "-Dquarkus.package.jar.type=fast-jar",
     "-DTEST_TO_MAIN_MAPPINGS=.quarkus-classes:.quarkus-classes",
+    # Quarkus's CRaC support (io.quarkus.bootstrap.runner.CracSupport): Vert.x HTTP stops its
+    # servers before a checkpoint and starts them again after the restore, so a test checkpoint
+    # taken with the application started serves the restored tests.
+    "-Dquarkus.package.jar.crac.enabled=true",
+    # The JDK checkpoints only the descriptors it opened itself: Netty's native epoll transport,
+    # Netty's own and gRPC's relocated copy, opens event loops and sockets the JDK cannot close or
+    # restore. Both run on Java NIO instead, whose descriptors the JDK handles.
+    "-Dio.netty.transport.noNative=true",
+    "-Dio.grpc.netty.shaded.io.netty.transport.noNative=true",
 ]
 
 QuarkusTestCheckpointInfo = provider(
-    doc = "A test checkpoint: a test JVM that has loaded a suite's test classes and augmented their applications.",
+    doc = "A test checkpoint: a test JVM that has run a suite's warm-up class, its application started.",
     fields = {
         "archive": "The checkpoint, one zstd-compressed tar: `checkpoint/`, the JDK's checkpoint " +
                    "image, and `runtime/`, the JVM's runtime directory, holding its application " +
-                   "model, its class path and the files Quarkus wrote while augmenting.",
+                   "model, its class path and the files Quarkus wrote before the checkpoint.",
     },
 )
 
@@ -747,10 +756,11 @@ def _quarkus_test_checkpoint_impl(ctx):
     checkpoint = ctx.actions.declare_file(ctx.label.name + ".tar.zst")
     environment = dict(test[RunEnvironmentInfo].environment) if RunEnvironmentInfo in test else {}
 
-    # The test's launcher, run as the action, loads the suite's test classes and augments their
-    # applications, checkpoints the JVM and writes the checkpoint here instead of running tests
-    # (test_worker_launcher.sh.tpl).
+    # The test's launcher, run as the action, runs the suite's warm-up class, checkpoints the JVM
+    # after it and writes the checkpoint here (test_worker_launcher.sh.tpl).
     environment["QUARKUS_TEST_CHECKPOINT_FILE"] = checkpoint.path
+    environment["QUARKUS_TEST_WARM_UP_CLASS"] = ctx.attr.warm_up_test_class
+    environment["QUARKUS_TEST_CHECKPOINT_TIMEOUT_SECONDS"] = str(ctx.attr.timeout_seconds)
     ctx.actions.run(
         executable = test[DefaultInfo].files_to_run,
         outputs = [checkpoint],
@@ -759,7 +769,7 @@ def _quarkus_test_checkpoint_impl(ctx):
         use_default_shell_env = True,
         env = environment,
         mnemonic = "QuarkusTestCheckpoint",
-        progress_message = "Checkpointing the augmented test applications of %{label}",
+        progress_message = "Checkpointing the warmed-up test JVM of %{label}",
     )
     return [
         DefaultInfo(files = depset([checkpoint])),
@@ -769,17 +779,27 @@ def _quarkus_test_checkpoint_impl(ctx):
 quarkus_test_checkpoint = rule(
     implementation = _quarkus_test_checkpoint_impl,
     doc = """\
-Checkpoints a quarkus_test's JVM with the suite's test classes loaded and their applications augmented.
+Checkpoints a quarkus_test's JVM after it has run the suite's warm-up test class.
 
-The action runs `test`'s launcher, which opens a JUnit Platform launcher session, discovers the
-suite's every test class, so quarkus-junit's FacadeClassLoader loads them and augments an
-application for each of their test profiles and test resources, and checkpoints the JVM (Warp,
--XX:CRaCEngine=warp), then writes the image and the JVM's runtime directory as one
-zstd-compressed tar, its output. Each quarkus_test of the suite names this as its `checkpoint`: it
-reads the archive from its inputs, restores the JVM and runs its classes in the session, in the
-applications it augmented. The action needs root and the kernel's mounts: its `exec_properties`
-must give it a Firecracker VM, as its tests'.""",
+The action runs `test`'s launcher, which runs the suite's classes in one JUnit Platform execution,
+`warm_up_test_class` first: it starts its application and warms the JVM. Before the next class the
+JVM checkpoints (Warp, -XX:CRaCEngine=warp), and the launcher writes the image and the JVM's
+runtime directory as one zstd-compressed tar, its output. Each quarkus_test of the suite but the
+warm-up class's names this as its `checkpoint`: it reads the archive from its inputs and restores
+the JVM, whose execution goes on with its classes, in the running application when they share the
+warm-up class's test profile and resources. The action needs root and the kernel's mounts: its
+`exec_properties` must give it a Firecracker VM, as its tests'.""",
     attrs = {
+        "timeout_seconds": attr.int(
+            default = 420,
+            doc = "How long the checkpoint action may run before its launcher prints the JVM's " +
+                  "threads and log and fails it: Bazel gives a build action no timeout of its own.",
+        ),
+        "warm_up_test_class": attr.string(
+            mandatory = True,
+            doc = "The fully qualified name of the suite's test class the JVM runs before it " +
+                  "checkpoints. Its own quarkus_test does not restore the checkpoint: it ran before it.",
+        ),
         "test": attr.label(
             mandatory = True,
             executable = True,

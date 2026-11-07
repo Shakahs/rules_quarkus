@@ -1,4 +1,18 @@
-exports_files(
-    ["TestJvmEntryPoint.java"],
+filegroup(
+    name = "test_jvm_entry_point_sources",
+    srcs = [
+        "RestoredRunListener.java",
+        "TestJvmCheckpoint.java",
+        "TestJvmEntryPoint.java",
+        "WarmUpCheckpointCondition.java",
+        "WarmUpClassOrderer.java",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# JUnit Jupiter auto-detects WarmUpCheckpointCondition, in the test checkpoint's execution alone.
+filegroup(
+    name = "test_jvm_entry_point_resources",
+    srcs = ["src/main/resources/META-INF/services/org.junit.jupiter.api.extension.Extension"],
     visibility = ["//visibility:public"],
 )
