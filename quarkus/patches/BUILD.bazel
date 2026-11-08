@@ -3,8 +3,6 @@ load("@rules_java//java:java_library.bzl", "java_library")
 exports_files([
     "DirectoryIndexTest.java",
     "directory_indexes.patch",
-    "soci_linux_5_15.patch",
-    "soci_image_transfer_logging.patch",
 ])
 
 java_library(

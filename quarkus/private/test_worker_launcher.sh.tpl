@@ -117,6 +117,9 @@ release_test_jvm_resources() {
     if ! stop_dev_services && [ "$status" -eq 0 ]; then
       status=1
     fi
+    if ! release_dev_services_container_runtime && [ "$status" -eq 0 ]; then
+      status=1
+    fi
   fi
   if mountpoint -q "$RUNTIME_DIR"; then
     umount "$RUNTIME_DIR"
@@ -330,7 +333,6 @@ log_launcher_phase "test JVM exited with $test_jvm_status"
 FINAL_EXIT=$test_jvm_status
 
 source "${WORKSPACE_DIR}/%{reports_helper}"
-_save_soci_snapshotter_log
 if [ -n "${XML_OUTPUT_FILE:-}" ] && ! _write_bazel_test_xml "$XML_OUTPUT_FILE" "$REPORTS_DIR"; then
   echo "ERROR: Failed to write Bazel JUnit XML report" >&2
   if [ "$FINAL_EXIT" -eq 0 ]; then FINAL_EXIT=1; fi

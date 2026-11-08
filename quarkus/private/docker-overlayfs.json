@@ -1,5 +1,5 @@
 {
   "containerd": "/run/containerd/containerd.sock",
   "features": {"containerd-snapshotter": true},
-  "storage-driver": "soci"
+  "storage-driver": "overlayfs"
 }

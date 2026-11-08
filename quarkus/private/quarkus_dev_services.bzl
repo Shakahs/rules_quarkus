@@ -6,10 +6,9 @@ Compose project the tests start. It writes them into one shell script (dev_servi
 the test launchers and the dev launcher source:
 
   * a quarkus_test or quarkus_integration_test naming it as its `dev_services` starts the guest
-    Docker runtime (soci_docker_runtime), exports the image variables and starts the Compose
-    project, waiting until every service is running, before its JVM starts: a test restoring a
-    checkpoint connects to them as soon as it is restored, and Quarkus, augmenting, discovers only
-    the services already running. A test checkpoint saves the data directories of the services
+    Docker runtime, exports the image variables and starts the Compose project. Initial JVM
+    startup waits for the services; checkpoint restoration runs concurrently and its restore hook
+    waits for service readiness before reconnecting. A test checkpoint saves the data directories of the services
     named in `checkpointed_service_data`, which hold what the application's startup wrote, and a
     test restoring it starts those services from them;
   * a dev target naming it exports the image variables; its own Compose Dev Services start the
@@ -104,7 +103,10 @@ def _quarkus_dev_services_impl(ctx):
         }}),
     )
 
-    docker_runtime = ctx.attr._docker_runtime[DefaultInfo]
+    container_store_files = ctx.files.container_store
+    if container_store_files and (len(container_store_files) != 1 or container_store_files[0].is_directory):
+        fail("container_store must provide one prepared containerd filesystem image")
+    docker_runtime = (ctx.attr._input_docker_runtime if container_store_files else ctx.attr._docker_runtime)[DefaultInfo]
     script = ctx.actions.declare_file(ctx.label.name + ".sh")
     ctx.actions.expand_template(
         template = ctx.file._template,
@@ -120,13 +122,14 @@ def _quarkus_dev_services_impl(ctx):
             "%{compose_project}": _shell_words([ctx.attr.compose_project]),
             "%{compose_project_images}": _shell_words(ctx.attr.compose_project_images),
             "%{docker_runtime}": _shell_words([_runfile_path(ctx, docker_runtime.files_to_run.executable)]),
+            "%{container_store}": _shell_words([_runfile_path(ctx, container_store_files[0]) if container_store_files else ""]),
             "%{image_digests}": _shell_words([_runfile_path(ctx, digest) for digest in image_digests]),
             "%{image_repository}": _shell_words([ctx.attr.image_repository]),
             "%{image_variables}": _shell_words(image_variables),
         },
     )
     runfiles = ctx.runfiles(
-        files = [script, checkpointed_service_data_compose_file, prebaked_service_data_compose_file, docker_runtime.files_to_run.executable] + prebaked_directories + image_digests + ([ctx.file.compose_file] if ctx.file.compose_file else []),
+        files = [script, checkpointed_service_data_compose_file, prebaked_service_data_compose_file, docker_runtime.files_to_run.executable] + container_store_files + prebaked_directories + image_digests + ([ctx.file.compose_file] if ctx.file.compose_file else []),
     ).merge_all([docker_runtime.default_runfiles] + [target[DefaultInfo].default_runfiles for target in image_targets])
     return [
         DefaultInfo(files = depset([script]), runfiles = runfiles),
@@ -149,11 +152,14 @@ quarkus_app's dev target names it as its `dev_services`.""",
         ),
         "image_repository": attr.string(
             mandatory = True,
-            doc = "The registry repository every image is pulled from by its digest.",
+            doc = "The repository prefix naming each image by its digest in the container runtime.",
+        ),
+        "container_store": attr.label(
+            doc = "A Bazel-prepared ext4 filesystem containing containerd's unpacked overlayfs snapshots, mounted directly from workspace inputs at /var/lib/containerd.",
         ),
         "compose_file": attr.label(
             allow_single_file = True,
-            doc = "The Compose project the tests start before their JVM.",
+            doc = "The Compose project the tests start alongside their application.",
         ),
         "compose_profiles": attr.string_list(
             doc = "The Compose profiles the tests start the project with.",
@@ -182,7 +188,12 @@ quarkus_app's dev target names it as its `dev_services`.""",
                   "saves the modified directories into its output after stopping the services.",
         ),
         "_docker_runtime": attr.label(
-            default = Label("//quarkus/private:soci_docker_runtime"),
+            default = Label("//quarkus/private:docker_runtime"),
+            executable = True,
+            cfg = "target",
+        ),
+        "_input_docker_runtime": attr.label(
+            default = Label("//quarkus/private:input_docker_runtime"),
             executable = True,
             cfg = "target",
         ),

@@ -3,11 +3,12 @@
 load("@rules_java//java:java_binary.bzl", "java_binary")
 load("@rules_java//java:java_library.bzl", "java_library")
 load("@rules_java//java:java_test.bzl", "java_test")
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load(":application_model_aspect_test.bzl", "application_model_aspect_test_suite")
 load(":build_properties_test.bzl", "build_properties_test_suite")
 load(":codegen_metadata_test.bzl", "codegen_metadata_test_suite")
 load(":continuous_tests_test.bzl", "continuous_tests_test_suite")
-load(":docker_runtime.bzl", "soci_docker_runtime")
+load(":docker_runtime.bzl", "docker_runtime")
 load(":model_catalogs_test.bzl", "model_catalogs_test_suite")
 load(":quarkus_app_impl_test.bzl", "quarkus_app_impl_test_suite")
 load(":quarkus_test_impl_test.bzl", "quarkus_test_impl_test_suite")
@@ -30,9 +31,8 @@ exports_files([
     "dev_services.sh.tpl",
     "quarkus_dev_services.bzl",
     "registry_image_load.sh.tpl",
-    "containerd-soci.toml",
-    "docker-soci.json",
-    "soci-snapshotter.toml",
+    "containerd-overlayfs.toml",
+    "docker-overlayfs.json",
     "quarkus_app_impl.bzl",
     "quarkus_dev_impl.bzl",
     "quarkus_test_impl.bzl",
@@ -42,8 +42,8 @@ exports_files([
     "versions.bzl",
 ])
 
-soci_docker_runtime(
-    name = "soci_docker_runtime",
+docker_runtime(
+    name = "docker_runtime",
     target_compatible_with = [
         "@platforms//os:linux",
         "@platforms//cpu:x86_64",
@@ -51,9 +51,9 @@ soci_docker_runtime(
     visibility = ["//visibility:public"],
 )
 
-test_suite(
-    name = "soci_snapshotter_tests",
-    tests = ["@com_github_awslabs_soci_snapshotter//fs/layer:layer_test"],
+sh_binary(
+    name = "input_docker_runtime",
+    srcs = ["input_docker_runtime.sh"],
     visibility = ["//visibility:public"],
 )
 

@@ -221,7 +221,7 @@ starting Quarkus or its test resources. CRaC invokes `afterRestore` in registrat
 hook waits for the launcher's readiness signal before Quarkus's HTTP server and subsequent
 application restore callbacks resume. It logs when the wait starts and its elapsed milliseconds
 when readiness arrives. This measures the remaining readiness delay after the JVM has restored,
-while Docker startup, image pulls and database startup have run concurrently with image
+while Docker startup and database startup have run concurrently with image
 preparation and restoration.
 The pipe is created afresh in each test action; no pipe descriptor is checkpointed or inherited
 by the restoring JVM. The launcher retains the pipe until JVM exit, so an early readiness signal
@@ -266,9 +266,9 @@ and the Compose project they run in. The rule writes one script (`dev_services.s
 every launcher sources:
 
 - The test launchers call `start_dev_services` before a new JVM starts, or concurrently with a
-  JVM restoring a checkpoint, whose first application restore hook waits for readiness. On a machine that already
-  runs a Docker daemon without the SOCI snapshotter, a developer's, it uses that daemon. Otherwise
-  it starts the guest's SOCI Docker runtime. It then exports each image variable as
+  JVM restoring a checkpoint, whose first application restore hook waits for readiness. A
+  configured container store is bind-mounted directly from workspace inputs and opened by
+  containerd's overlayfs snapshotter. It then exports each image variable as
   `<image_repository>@<digest>` and the project's name as `RULES_QUARKUS_COMPOSE_PROJECT` (the
   prefix, then 16 hex digits of each of the project's images' digests). Last, it runs
   `docker compose --project-name ... --profile ... up --detach --wait`, so every service is running
@@ -276,13 +276,6 @@ every launcher sources:
 - `quarkus_app`'s dev launcher calls `export_dev_service_variables`, which exports the same
   variables. Dev mode's own Dev Services start their containers, and its continuous tests find the
   tests' project by its name.
-
-SOCI's debug log (`soci.log` in test outputs) records completed registry transfers with
-`pull_mode`, layer `digest`, compressed payload `size` in bytes, `latency_ms` and
-`download_mib_per_second`. Lazy range reads log the bytes actually copied from the HTTP response;
-parallel full-layer downloads log the completed layer size and include its image `ref`. These
-are individual transfer rates, including request and body-read time, rather than aggregate
-image throughput. Concurrent transfers overlap, so their elapsed times must not be added.
 
 Quarkus discovers and starts a Compose project's services while it augments, and the running
 application keeps the addresses it found. Those addresses must be the same in every VM restoring
@@ -292,6 +285,20 @@ application starts itself, such as a Testcontainers container, must still be rea
 restoring VM at the address the application recorded.
 
 ## Fixed paths
+
+`quarkus_dev_services.container_store` can name a Bazel-prepared containerd filesystem image. The
+launcher loop-mounts it directly from the action's inputs at `/var/lib/containerd`, starts
+containerd with its overlayfs snapshotter and starts Docker against that store. Rules_img
+prepares the images independently with zstd layers; the store action registers and unpacks them.
+Containerd uses the prepared input snapshots directly during tests.
+Preparation prunes the compressed layer blobs with containerd's native synchronous garbage
+collection, so the test inputs retain only the snapshots and image metadata.
+The filesystem preserves snapshot symlinks, ownership, modes and extended attributes that a
+Bazel directory output cannot transport. Rules_img writes it in a normal remote action after
+the Firecracker preparation action closes containerd and archives the store from scratch.
+Compose starts with `--pull never`; tests using this store do not contact ECR or copy compressed
+image layers. Shutdown stops the containers and both daemons before releasing the store mount,
+so it does not prevent VM recycling.
 
 The engine reopens the files the JVM held at the paths it opened them by. So the test JVM reads
 everything at the same paths in the checkpoint action and in every restoring action:

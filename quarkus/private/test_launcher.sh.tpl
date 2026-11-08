@@ -168,10 +168,16 @@ done < "$DIRECT_JARS_FILE"
 MODEL_DIR=$(mktemp -d "$TEST_TMPDIR/quarkus-model.XXXXXX")
 ARTIFACT_METADATA_DIR=""
 _cleanup_test_dirs() {
+  local status=$?
+  if [ -n "$DEV_SERVICES_SCRIPT" ]; then
+    stop_dev_services || status=1
+    release_dev_services_container_runtime || status=1
+  fi
   rm -rf "$MODEL_DIR"
   if [ -n "$ARTIFACT_METADATA_DIR" ]; then
     rm -rf "$ARTIFACT_METADATA_DIR"
   fi
+  return "$status"
 }
 trap _cleanup_test_dirs EXIT
 
@@ -371,7 +377,6 @@ TEST_REQUEST_ARGS=($TEST_ARGS "--reports-dir=$REPORTS_DIR")
 FINAL_EXIT=$?
 
 rm -f "$JAVA_ARGS_FILE" "$MODEL_APP_CP_FILE"
-_save_soci_snapshotter_log
 
 # Publish JUnit's real test suites to Bazel. A reporting failure can fail an
 # otherwise successful test, but never replaces or hides a JUnit failure.

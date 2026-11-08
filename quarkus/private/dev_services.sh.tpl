@@ -13,6 +13,7 @@ DEV_SERVICES_COMPOSE_PROFILES=(%{compose_profiles})
 DEV_SERVICES_COMPOSE_PROJECT=%{compose_project}
 DEV_SERVICES_COMPOSE_PROJECT_IMAGES=(%{compose_project_images})
 DEV_SERVICES_DOCKER_RUNTIME=%{docker_runtime}
+DEV_SERVICES_CONTAINER_STORE=%{container_store}
 # The services whose data a test checkpoint writes into its output and a test restoring it starts
 # from, and the Compose files mounting declared prebaked inputs or checkpoint inputs directly.
 CHECKPOINTED_SERVICES=(%{checkpointed_services})
@@ -26,8 +27,7 @@ log_dev_services_phase() {
   echo "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ) $*"
 }
 
-# Exports each image's variable: its registry reference, which the container runtime pulls through
-# its SOCI snapshotter when a container first asks for it.
+# Exports each image's immutable name in the containerd store.
 export_dev_service_images() {
   local index digest
   for index in "${!DEV_SERVICE_IMAGE_VARIABLES[@]}"; do
@@ -55,19 +55,33 @@ export_dev_service_variables() {
 }
 
 # The Docker daemon the services run on. A machine already running one with a snapshotter of its
-# own, a developer's, runs them there, pulling with its own registry login. Otherwise this is a
-# remote executor's VM: the guest runtime starts Docker with the SOCI snapshotter, or finds the one
-# an earlier action started, and logs in with the executor's registry credentials, which Compose
-# and Testcontainers then send with their pulls.
+# own, a developer's, runs them there. A configured container store is mounted directly from
+# the action inputs and opened by containerd's standard overlayfs snapshotter.
 start_dev_services_container_runtime() {
+  if [ -n "$DEV_SERVICES_CONTAINER_STORE" ]; then
+    "$RUNFILES_DIR/$DEV_SERVICES_DOCKER_RUNTIME" start "$RUNFILES_DIR/$DEV_SERVICES_CONTAINER_STORE"
+    return
+  fi
   local driver
   driver=$(docker info --format '{{.Driver}}' 2>/dev/null || true)
-  if [ -n "$driver" ] && [ "$driver" != soci ]; then
+  if [ -n "$driver" ] && [ "$driver" != overlayfs ]; then
     log_dev_services_phase "Docker runtime: this machine's, storage-driver=$driver"
     return 0
   fi
   RUNFILES_DIR="$RUNFILES_DIR" TEST_TMPDIR="${TEST_TMPDIR:-}" "$RUNFILES_DIR/$DEV_SERVICES_DOCKER_RUNTIME"
   export DOCKER_CONFIG=/root/.docker
+}
+
+# The store is an action input: stop its daemons and unmount its filesystem before VM recycling.
+release_dev_services_container_runtime() {
+  if [ -n "$DEV_SERVICES_CONTAINER_STORE" ]; then
+    if [ -n "${RULES_QUARKUS_COMPOSE_PROJECT:-}" ]; then
+      docker compose --project-name "$RULES_QUARKUS_COMPOSE_PROJECT" \
+        --file "$RUNFILES_DIR/$DEV_SERVICES_COMPOSE_FILE" --profile '*' \
+        down --volumes --timeout 120 </dev/null
+    fi
+    "$RUNFILES_DIR/$DEV_SERVICES_DOCKER_RUNTIME" stop
+  fi
 }
 
 # Starts the Docker runtime, exports the image variables and starts the Compose project, returning
@@ -86,6 +100,10 @@ start_dev_services() {
     return 0
   fi
   local profile
+  local pull_arguments=()
+  if [ -n "$DEV_SERVICES_CONTAINER_STORE" ]; then
+    pull_arguments=(--pull never)
+  fi
   DEV_SERVICES_COMPOSE_ARGUMENTS=(--project-name "$RULES_QUARKUS_COMPOSE_PROJECT" --file "$RUNFILES_DIR/$DEV_SERVICES_COMPOSE_FILE")
   for profile in "${DEV_SERVICES_COMPOSE_PROFILES[@]}"; do
     DEV_SERVICES_COMPOSE_ARGUMENTS+=(--profile "$profile")
@@ -94,7 +112,7 @@ start_dev_services() {
     mount_checkpointed_service_data "$checkpoint_mode" "$checkpointed_service_data"
   fi
   log_dev_services_phase "Compose project starting: $RULES_QUARKUS_COMPOSE_PROJECT"
-  docker compose "${DEV_SERVICES_COMPOSE_ARGUMENTS[@]}" up --detach --wait </dev/null
+  docker compose "${DEV_SERVICES_COMPOSE_ARGUMENTS[@]}" up --detach --wait "${pull_arguments[@]}" </dev/null
   log_dev_services_phase "Compose project running: $RULES_QUARKUS_COMPOSE_PROJECT"
   if [ "$checkpoint_mode" = restore ]; then
     await_dev_service_readiness_logs
@@ -206,8 +224,8 @@ stop_checkpointed_services() {
   log_dev_services_phase "checkpointed service data written: ${CHECKPOINTED_SERVICES[*]}, $(du -sh "$output" | cut -f1)"
 }
 
-# The JVM has exited before this runs. Stop the containers, retaining Docker and its image cache
-# on scratch. A running container's bind mount keeps BuildBuddy's workspace device busy even
+# The JVM has exited before this runs. Stop the containers before releasing their runtime.
+# A running container's bind mount keeps BuildBuddy's workspace device busy even
 # after the launcher's own mounts are released, which prevents runner recycling.
 stop_dev_services() {
   if [ -z "$DEV_SERVICES_COMPOSE_FILE" ]; then
