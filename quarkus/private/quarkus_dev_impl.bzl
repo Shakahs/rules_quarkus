@@ -21,6 +21,7 @@ load("//quarkus/private:classpath_utils.bzl", "collect_deployment_classpath", "c
 load("//quarkus/private:coverage_transition.bzl", "disable_coverage_transition", "single_transitioned_target")
 load("//quarkus/private:model_assembly.bzl", "assemble_application_model", "assemble_model_from_parts")
 load("//quarkus/private:quarkus_codegen_impl.bzl", "collect_codegen_input_dirs", "quarkus_codegen_metadata_aspect")
+load("//quarkus/private:quarkus_dev_services.bzl", "QuarkusDevServicesInfo")
 load("//quarkus/private:quarkus_test_impl.bzl", "QuarkusContinuousTestInfo")
 
 def _hot_reload_bazel_target(ctx):
@@ -173,6 +174,8 @@ def _quarkus_dev_impl(ctx):
     )
     if continuous_tests:
         runfiles = runfiles.merge(continuous_tests.runfiles)
+    if ctx.attr.dev_services:
+        runfiles = runfiles.merge(ctx.attr.dev_services[QuarkusDevServicesInfo].runfiles)
 
     return [
         DefaultInfo(executable = launcher, runfiles = runfiles),
@@ -202,6 +205,7 @@ def _write_dev_launcher(ctx, tool_jar, files, model_file, java_runtime, continuo
             "%{build_properties_file}": files.build_properties.short_path,
             "%{dev_build_args}": _join_dev_build_args(ctx.attr.dev_build_args),
             "%{codegen_input_dirs_file}": files.codegen_input_dirs.short_path,
+            "%{dev_services_script}": ctx.attr.dev_services[QuarkusDevServicesInfo].script_runfiles_path if ctx.attr.dev_services else "",
             "%{continuous_test_environment}": "\n".join(continuous_tests.environment_exports) if continuous_tests else "",
             "%{continuous_test_jvm_flags_file}": continuous_tests.jvm_flags_file.short_path if continuous_tests else "",
             "%{continuous_test_model}": continuous_tests.model.short_path if continuous_tests else "",
@@ -277,6 +281,11 @@ Quarkus's continuous testing does: their tests are assembled into one TEST model
 application is this target's, and a hot-reload rebuild of this target rebuilds them too. Their
 environment, data, JVM flags and test-augmentation properties become the dev process's.
 """,
+        ),
+        "dev_services": attr.label(
+            providers = [QuarkusDevServicesInfo],
+            doc = "The `quarkus_dev_services` dev mode runs beside: the launcher exports the " +
+                  "images' variables, which the application's Dev Services start.",
         ),
         "dev_watch_dirs": attr.string_list(
             doc = """\

@@ -26,6 +26,8 @@ exports_files([
     "test_reports.sh",
     "docker_runtime.bzl",
     "docker_runtime.sh.tpl",
+    "dev_services.sh.tpl",
+    "quarkus_dev_services.bzl",
     "registry_image_load.sh.tpl",
     "containerd-soci.toml",
     "docker-soci.json",

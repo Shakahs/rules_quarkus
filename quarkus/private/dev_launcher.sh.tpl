@@ -8,8 +8,6 @@ cleanup() {
 }
 trap cleanup EXIT ERR TERM INT QUIT ABRT
 
-# A runner that prepares the machine and then executes this launcher from its own runfiles, which
-# hold the dev target's, names that tree in RUNFILES_DIR, as a test runner names the test's.
 RUNFILES_DIR="${RUNFILES_DIR:-${BASH_SOURCE[0]}.runfiles}"
 
 # Resolve paths relative to runfiles
@@ -29,6 +27,15 @@ CONTINUOUS_TEST_MODEL="%{continuous_test_model}"
 CONTINUOUS_TEST_JVM_FLAGS_FILE="%{continuous_test_jvm_flags_file}"
 WORKSPACE_DIR="${RUNFILES_DIR}/%{workspace}"
 %{continuous_test_environment}
+
+# The container services dev mode runs beside (quarkus_dev_services): their images' variables, which
+# the application's Dev Services start on this machine's Docker, and the name of the Compose project
+# its continuous tests find.
+DEV_SERVICES_SCRIPT="%{dev_services_script}"
+if [ -n "$DEV_SERVICES_SCRIPT" ]; then
+  source "$RUNFILES_DIR/$DEV_SERVICES_SCRIPT"
+  export_dev_service_variables
+fi
 
 # Build absolute-path classpath files for quarkifier (avoids E2BIG on Linux).
 # Each entry in the source files is prefixed with the runfiles directory.

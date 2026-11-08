@@ -48,6 +48,14 @@ if [ -z "${TEST_TMPDIR:-}" ]; then
   exit 1
 fi
 
+# The container services the test runs beside (quarkus_dev_services): the Docker runtime, the
+# images' variables and the Compose project, every service running before the JVM starts.
+DEV_SERVICES_SCRIPT="%{dev_services_script}"
+if [ -n "$DEV_SERVICES_SCRIPT" ]; then
+  source "$RUNFILES_DIR/$DEV_SERVICES_SCRIPT"
+  start_dev_services || exit 1
+fi
+
 # Validate packaged integration artifacts before TEST-mode model generation.
 if [ "$TEST_KIND" = "integration" ]; then
   if [ "$ARTIFACT_TYPE" = "native" ]; then

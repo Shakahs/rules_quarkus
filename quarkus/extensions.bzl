@@ -471,6 +471,7 @@ added to Quarkus augmentation automatically.
 load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_app_impl.bzl", "quarkus_app_rule")
 load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_codegen_impl.bzl", "quarkus_codegen_root_rule", "quarkus_codegen_rule")
 load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_dev_impl.bzl", "quarkus_dev_rule")
+load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_dev_services.bzl", _quarkus_dev_services = "quarkus_dev_services")
 load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_extension_impl.bzl", "quarkus_extension_runtime_rule")
 load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_native_app_impl.bzl", "quarkus_native_app_rule")
 load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_native_container_app_impl.bzl", "quarkus_native_container_app_rule")
@@ -502,8 +503,12 @@ _TEST_INFRASTRUCTURE_DEPS = [
 _DEFAULT_BUILDER_IMAGE = DEFAULT_NATIVE_BUILDER_IMAGE
 
 # The test checkpoint a suite's quarkus_test targets restore (`checkpoint`): an action running a
-# quarkus_test that has loaded every class of the suite and augmented their applications.
+# quarkus_test of the suite that checkpoints its JVM after the suite's warm-up class.
 quarkus_test_checkpoint = _quarkus_test_checkpoint
+
+# The container services an application's tests and dev mode run beside (`dev_services`): the
+# images they start and the Compose project the tests start before their JVM.
+quarkus_dev_services = _quarkus_dev_services
 
 # One class directory of a suite's test libraries, the test classes directory of each of its
 # quarkus_test targets (`test_classes_directory`).
@@ -642,7 +647,7 @@ def quarkus_java_library(name, srcs = [], resources = [], deps = [], codegen_src
         **java_kwargs
     )
 
-def quarkus_app(name, dev = True, dev_build_args = [], dev_deps = None, dev_project_files = {{}}, dev_watch_dirs = [], continuous_tests = [], native = False, native_container_build = False,
+def quarkus_app(name, dev = True, dev_build_args = [], dev_deps = None, dev_project_files = {{}}, dev_services = None, dev_watch_dirs = [], continuous_tests = [], native = False, native_container_build = False,
                 native_container_runtime = "auto", native_builder_image = _DEFAULT_BUILDER_IMAGE,
                 package_type = "fast-jar", build_properties = {{}}, **kwargs):
     \"\"\"Builds a Quarkus application with optional dev-mode and native targets.
@@ -670,6 +675,8 @@ def quarkus_app(name, dev = True, dev_build_args = [], dev_deps = None, dev_proj
             directory and deletes whatever else it holds. The outputs are built in the dev
             configuration, rebuilt with the dev target on every hot-reload rebuild, and
             mirrored after it, a changed file rewritten in place.
+        dev_services: The quarkus_dev_services the dev target runs beside: its launcher exports
+            their images' variables, which the application's Dev Services start.
         dev_watch_dirs: Workspace-relative directories the hot-reload watcher observes beyond
             the source roots derived from `deps` (e.g. ["web/js/src/main/scala"]). Sources that
             reach the application as a built asset rather than as a classpath entry have no
@@ -742,6 +749,7 @@ def quarkus_app(name, dev = True, dev_build_args = [], dev_deps = None, dev_proj
             core_deployment_deps = _CORE_DEPLOYMENT_DEPS,
             dev_build_args = dev_build_args,
             dev_project_files = dev_project_files,
+            dev_services = dev_services,
             dev_watch_dirs = dev_watch_dirs,
             **dev_common
         )
