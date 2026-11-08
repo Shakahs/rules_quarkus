@@ -103,7 +103,12 @@ the container CLI the Dev Services need. The launcher:
    - `runtime/`, the runtime directory as is. It holds the files Quarkus and its libraries wrote
      before the checkpoint, which the restored JVM still has open or mapped: brotli4j's native
      library, which it copies out of its jar into the JVM's temporary directory and loads from
-     there, Quarkus's log file, Narayana's object store and the extracted webjars.
+     there, Quarkus's log file, Narayana's object store and the extracted webjars;
+   - `services/<service>`, the data directory of each service the `dev_services` name in
+     `checkpointed_service_data`. The application's startup wrote it before the checkpoint, for
+     example the databases its Flyway migrations and Hibernate schema updates changed. The launcher
+     stops those services (`docker compose stop`) and copies each directory out of its stopped
+     container (`docker compose cp`).
 
 Generic CPU features let a test action on another executor's CPU restore the image.
 
@@ -133,6 +138,11 @@ it.
 
 The launcher also fails the action whenever the JVM exits without writing an image.
 
+A test action has Bazel's test timeout (`TEST_TIMEOUT`), which a Firecracker executor enforces by
+killing the action, again without a signal. Fifteen seconds before it, the launcher sends itself the
+same TERM: the JVM prints its threads into its log, which reaches the action's output, and is
+killed.
+
 ### What the checkpoint holds open
 
 The JDK checkpoints only the file descriptors it opened itself. `test_runtime_resource_policies.yaml`
@@ -149,22 +159,31 @@ sockets outside the JDK, so the test JVM runs Netty on Java NIO: `-Dio.netty.tra
 and `-Dio.grpc.netty.shaded.io.netty.transport.noNative=true` for gRPC's relocated copy (the
 shading relocates the property name too).
 
-Closed sockets include the datasources' pooled JDBC connections. The application validates a
-connection when it borrows it
-(`%test.quarkus.datasource."<name>".jdbc.validate-on-borrow=true`), so Agroal replaces the dead
-connections after the restore.
+Closed sockets include any JDBC connection the application holds. A pool's validation does not
+find every closed connection: the Microsoft SQL Server driver's XA connection holds a second,
+internal control connection, which a borrow validation's query does not use. So the application's
+test datasources keep no connections
+(`%test.quarkus.datasource."<name>".jdbc.pooling-enabled=false`, Agroal's pool-less
+implementation), and the restored application opens new ones.
 
 ## The restoring test
 
 A `quarkus_test` with `checkpoint` set:
 
-1. decompresses `core.img.zst` from its inputs into `/tmp/rules-quarkus/checkpoint/core.img` and
+1. starts its `dev_services` with the checkpoint's service data. It removes the checkpointed services
+   a recycled VM still runs, with their anonymous volumes. It copies each `services/<service>` to
+   `/tmp/rules-quarkus/services/<service>` and makes it writable, because the service writes to it
+   and the checkpoint is read-only in the action's inputs. It then adds the `quarkus_dev_services`
+   target's generated Compose file, which bind-mounts each copy at the service's data directory, to
+   `compose up`. The restored application therefore finds the data it left in the checkpoint
+   action;
+2. decompresses `core.img.zst` from its inputs into `/tmp/rules-quarkus/checkpoint/core.img` and
    links `engine` there: Warp memory-maps `core.img` on restore, so it is a regular file. It copies
    `runtime/` to `/tmp/rules-quarkus/runtime`, where Warp reopens the files the JVM had open or
    mapped, and where the restored JVM goes on writing;
-2. exports its class selection (`QUARKUS_TEST_SELECTION`), reports directory
+3. exports its class selection (`QUARKUS_TEST_SELECTION`), reports directory
    (`QUARKUS_TEST_REPORTS_DIR`), `QUARKUS_TEST_FAIL_FAST` and `QUARKUS_TEST_FAIL_IF_NO_TESTS`;
-3. starts the JDK with `-XX:CRaCRestoreFrom=/tmp/rules-quarkus/checkpoint`. The JDK updates
+4. starts the JDK with `-XX:CRaCRestoreFrom=/tmp/rules-quarkus/checkpoint`. The JDK updates
    `System.getenv()` on restore, so the restored JVM reads the action's environment.
 
 The JUnit execution then goes on. `WarmUpCheckpointCondition` enables the selected classes and
@@ -222,6 +241,7 @@ everything at the same paths in the checkpoint action and in every restoring act
 | `/tmp/rules-quarkus/tmp` | the JVM's `TEST_TMPDIR` |
 | `/tmp/rules-quarkus/outputs` | the JVM's `TEST_UNDECLARED_OUTPUTS_DIR` |
 | `/tmp/rules-quarkus/test-jvm.log` | the JVM's output, streamed into the action's output |
+| `/tmp/rules-quarkus/services` | a restoring test's writable copies of the checkpointed services' data, bind-mounted into their containers |
 
 The launcher exports the JVM's `TEST_WORKSPACE`, so the checkpoint action, which Bazel gives no test
 environment, resolves runfiles as a test does.

@@ -29,13 +29,16 @@ CHECKPOINT_IMAGE_DIR="$TEST_JVM_ROOT/checkpoint"
 TEST_JVM_TMPDIR="$TEST_JVM_ROOT/tmp"
 TEST_JVM_OUTPUTS_DIR="$TEST_JVM_ROOT/outputs"
 TEST_JVM_LOG="$TEST_JVM_ROOT/test-jvm.log"
+# A restoring test's writable copies of the checkpointed services' data, which those services start
+# from.
+RESTORED_SERVICE_DATA_DIR="$TEST_JVM_ROOT/services"
 # The JVM's JUnit XML reports. The checkpointed JVM's report listener holds this path, and writes
 # the restoring action's reports there.
 REPORTS_DIR="$TEST_JVM_ROOT/reports"
 
-# The checkpoint action names its output directory, which receives core.img zstd-compressed, engine
-# and the runtime directory as is; a test with a checkpoint reads them from that directory in its
-# inputs; any other test starts its JVM.
+# The checkpoint action names its output directory, which receives core.img zstd-compressed, engine,
+# the runtime directory as is and the checkpointed services' data directories; a test with a
+# checkpoint reads them from that directory in its inputs; any other test starts its JVM.
 CHECKPOINT="%{checkpoint}"
 if [ -n "${QUARKUS_TEST_CHECKPOINT_DIR:-}" ]; then
   LAUNCH_MODE=checkpoint
@@ -61,11 +64,17 @@ mkdir -p "$TEST_JVM_ROOT" "$TEST_TMPDIR"
 
 # The container services the test runs beside (quarkus_dev_services): the Docker runtime, the
 # images' variables and the Compose project, every service running before the JVM starts. A
-# restored JVM connects to them at once; an augmenting one discovers only those already running.
+# restored JVM connects to them at once; an augmenting one discovers only those already running. A
+# restored JVM's application expects the data its startup wrote in the checkpoint action: the
+# checkpointed services start from the checkpoint's copy of their data.
 DEV_SERVICES_SCRIPT="%{dev_services_script}"
 if [ -n "$DEV_SERVICES_SCRIPT" ]; then
   source "$RUNFILES_DIR/$DEV_SERVICES_SCRIPT"
-  start_dev_services
+  if [ "$LAUNCH_MODE" = restore ]; then
+    start_dev_services "$CHECKPOINT_INPUT/services" "$RESTORED_SERVICE_DATA_DIR"
+  else
+    start_dev_services
+  fi
 fi
 # A recycled VM still holds the previous action's runfiles mount.
 if mountpoint -q "$RUNTIME_RUNFILES_DIR"; then
@@ -113,6 +122,23 @@ print_test_jvm_thread_dump() {
   kill -KILL "$test_jvm_pid" 2>/dev/null || true
   wait "$test_jvm_log_stream_pid" 2>/dev/null || true
   exit 143
+}
+# Sends the launcher TERM once the given number of seconds has passed, so it prints the JVM's threads
+# and log: a Firecracker executor kills an action past its timeout without a signal, and Bazel gives
+# a build action no timeout at all. The deadline takes its sleep down with it when the launcher ends
+# it, and holds none of the action's output open: the executor waits for that output to close.
+start_test_jvm_deadline() {
+  local seconds="$1"
+  (
+    trap 'kill "$test_jvm_deadline_sleep_pid" 2>/dev/null; exit 0' TERM
+    sleep "$seconds" &
+    test_jvm_deadline_sleep_pid=$!
+    wait "$test_jvm_deadline_sleep_pid" && kill -TERM $$
+  ) </dev/null >/dev/null 2>&1 &
+  test_jvm_deadline_pid=$!
+}
+stop_test_jvm_deadline() {
+  kill "$test_jvm_deadline_pid" 2>/dev/null || true
 }
 await_test_jvm() {
   trap print_test_jvm_thread_dump TERM
@@ -169,19 +195,10 @@ case "$LAUNCH_MODE" in
       -Djunit.quarkus.orderer.secondary-orderer=com.clementguillot.quarkifier.testing.runtime.WarmUpClassOrderer \
       "@$RUNTIME_DIR/test-jvm-arguments" "$TEST_JVM_MAIN" checkpoint "$QUARKUS_TEST_WARM_UP_CLASS" %{test_selection}
     log_launcher_phase "test JVM pid=$test_jvm_pid running the warm-up class $QUARKUS_TEST_WARM_UP_CLASS to checkpoint after it"
-    # Bazel gives a build action no timeout: past the checkpoint's own, the launcher is sent TERM,
-    # as a test action past its timeout is, and prints the JVM's threads and log.
-    # The deadline takes its sleep down with it when the launcher ends it, and holds none of the
-    # action's output open: the executor waits for that output to close.
-    (
-      trap 'kill "$checkpoint_deadline_sleep_pid" 2>/dev/null; exit 0' TERM
-      sleep "$QUARKUS_TEST_CHECKPOINT_TIMEOUT_SECONDS" &
-      checkpoint_deadline_sleep_pid=$!
-      wait "$checkpoint_deadline_sleep_pid" && kill -TERM $$
-    ) </dev/null >/dev/null 2>&1 &
-    checkpoint_deadline_pid=$!
+    # Past the checkpoint's own timeout, the launcher prints the JVM's threads and log.
+    start_test_jvm_deadline "$QUARKUS_TEST_CHECKPOINT_TIMEOUT_SECONDS"
     await_test_jvm
-    kill "$checkpoint_deadline_pid" 2>/dev/null || true
+    stop_test_jvm_deadline
     if [ ! -d "$CHECKPOINT_IMAGE_DIR" ] || [ -z "$(ls -A "$CHECKPOINT_IMAGE_DIR")" ]; then
       echo "ERROR: the test JVM exited with $test_jvm_status without checkpointing" >&2
       exit 1
@@ -193,6 +210,11 @@ case "$LAUNCH_MODE" in
     "$ZSTD" -3 -T0 -q "$CHECKPOINT_IMAGE_DIR/core.img" -o "$CHECKPOINT_OUTPUT/core.img.zst"
     cp "$CHECKPOINT_IMAGE_DIR/engine" "$CHECKPOINT_OUTPUT/engine"
     cp -a "$RUNTIME_DIR" "$CHECKPOINT_OUTPUT/runtime"
+    # The data the application's startup wrote into the checkpointed services, such as its
+    # migrated databases, which the restored application expects.
+    if [ -n "$DEV_SERVICES_SCRIPT" ]; then
+      save_checkpointed_service_data "$CHECKPOINT_OUTPUT/services"
+    fi
     log_launcher_phase "test JVM checkpointed: $(du -sh "$CHECKPOINT_IMAGE_DIR/core.img" | cut -f1) core.img, $(du -sh "$CHECKPOINT_OUTPUT/core.img.zst" | cut -f1) compressed, $(du -sh "$CHECKPOINT_OUTPUT/runtime" | cut -f1) runtime directory"
     exit 0
     ;;
@@ -216,7 +238,20 @@ case "$LAUNCH_MODE" in
     ;;
 esac
 
+# Shortly before Bazel's test timeout (TEST_TIMEOUT, in seconds from the action's start, which the
+# launcher's start approximates: bash's SECONDS counts from it), the launcher prints the JVM's
+# threads and log, leaving it the time to.
+TEST_JVM_THREAD_DUMP_SECONDS_BEFORE_TIMEOUT=15
+if [ -n "${TEST_TIMEOUT:-}" ]; then
+  test_jvm_thread_dump_delay=$((TEST_TIMEOUT - TEST_JVM_THREAD_DUMP_SECONDS_BEFORE_TIMEOUT - SECONDS))
+  if [ "$test_jvm_thread_dump_delay" -gt 0 ]; then
+    start_test_jvm_deadline "$test_jvm_thread_dump_delay"
+  fi
+fi
 await_test_jvm
+if [ -n "${test_jvm_deadline_pid:-}" ]; then
+  stop_test_jvm_deadline
+fi
 log_launcher_phase "test JVM exited with $test_jvm_status"
 FINAL_EXIT=$test_jvm_status
 

@@ -9,7 +9,9 @@ the test launchers and the dev launcher source:
     Docker runtime (soci_docker_runtime), exports the image variables and starts the Compose
     project, waiting until every service is running, before its JVM starts: a test restoring a
     checkpoint connects to them as soon as it is restored, and Quarkus, augmenting, discovers only
-    the services already running;
+    the services already running. A test checkpoint saves the data directories of the services
+    named in `checkpointed_service_data`, which hold what the application's startup wrote, and a
+    test restoring it starts those services from them;
   * a dev target naming it exports the image variables; its own Compose Dev Services start the
     project.
 """
@@ -50,12 +52,34 @@ def _quarkus_dev_services_impl(ctx):
     if ctx.file.compose_file and not ctx.attr.compose_project:
         fail("quarkus_dev_services '{}': a compose_file needs its compose_project".format(ctx.label.name))
 
+    if ctx.attr.checkpointed_service_data and not ctx.file.compose_file:
+        fail("quarkus_dev_services '{}': checkpointed_service_data names services of a compose_file".format(ctx.label.name))
+
+    # The Compose file a test restoring a checkpoint adds to the project's: each checkpointed
+    # service's data directory bind-mounted from the copy the launcher makes of the checkpoint's.
+    # JSON is YAML, which Compose reads.
+    checkpointed_service_data_compose_file = ctx.actions.declare_file(ctx.label.name + ".checkpointed-service-data.json")
+    ctx.actions.write(
+        output = checkpointed_service_data_compose_file,
+        content = json.encode({"services": {
+            service: {"volumes": [{
+                "type": "bind",
+                "source": "${RULES_QUARKUS_CHECKPOINTED_SERVICE_DATA_DIR}/" + service,
+                "target": data_directory,
+            }]}
+            for service, data_directory in ctx.attr.checkpointed_service_data.items()
+        }}),
+    )
+
     docker_runtime = ctx.attr._docker_runtime[DefaultInfo]
     script = ctx.actions.declare_file(ctx.label.name + ".sh")
     ctx.actions.expand_template(
         template = ctx.file._template,
         output = script,
         substitutions = {
+            "%{checkpointed_service_data_compose_file}": _shell_words([_runfile_path(ctx, checkpointed_service_data_compose_file)]),
+            "%{checkpointed_service_data_directories}": _shell_words(ctx.attr.checkpointed_service_data.values()),
+            "%{checkpointed_services}": _shell_words(ctx.attr.checkpointed_service_data.keys()),
             "%{compose_file}": _shell_words([_runfile_path(ctx, ctx.file.compose_file)] if ctx.file.compose_file else [""]),
             "%{compose_profiles}": _shell_words(ctx.attr.compose_profiles),
             "%{compose_project}": _shell_words([ctx.attr.compose_project]),
@@ -67,7 +91,7 @@ def _quarkus_dev_services_impl(ctx):
         },
     )
     runfiles = ctx.runfiles(
-        files = [script, docker_runtime.files_to_run.executable] + image_digests + ([ctx.file.compose_file] if ctx.file.compose_file else []),
+        files = [script, checkpointed_service_data_compose_file, docker_runtime.files_to_run.executable] + image_digests + ([ctx.file.compose_file] if ctx.file.compose_file else []),
     ).merge_all([docker_runtime.default_runfiles] + [target[DefaultInfo].default_runfiles for target in image_targets])
     return [
         DefaultInfo(files = depset([script]), runfiles = runfiles),
@@ -107,6 +131,13 @@ quarkus_app's dev target names it as its `dev_services`.""",
         ),
         "compose_project_images": attr.string_list(
             doc = "The variables of the images the Compose project's services start.",
+        ),
+        "checkpointed_service_data": attr.string_dict(
+            doc = "Each Compose service whose data the application's state at a test checkpoint " +
+                  "depends on, such as a database its startup migrates, keyed to its data " +
+                  "directory in the container. A test checkpoint stops the service once the JVM " +
+                  "has checkpointed and copies the directory into its output; a test restoring " +
+                  "the checkpoint starts the service with a copy of it bind-mounted there.",
         ),
         "_docker_runtime": attr.label(
             default = Label("//quarkus/private:soci_docker_runtime"),

@@ -13,6 +13,11 @@ DEV_SERVICES_COMPOSE_PROFILES=(%{compose_profiles})
 DEV_SERVICES_COMPOSE_PROJECT=%{compose_project}
 DEV_SERVICES_COMPOSE_PROJECT_IMAGES=(%{compose_project_images})
 DEV_SERVICES_DOCKER_RUNTIME=%{docker_runtime}
+# The services whose data a test checkpoint saves and a test restoring it starts from, their data
+# directories in their containers, and the Compose file that bind-mounts the restored copies.
+CHECKPOINTED_SERVICES=(%{checkpointed_services})
+CHECKPOINTED_SERVICE_DATA_DIRECTORIES=(%{checkpointed_service_data_directories})
+CHECKPOINTED_SERVICE_DATA_COMPOSE_FILE=%{checkpointed_service_data_compose_file}
 
 # UTC with milliseconds, as the Quarkus log and the snapshotter's log time their own lines.
 log_dev_services_phase() {
@@ -65,20 +70,66 @@ start_dev_services_container_runtime() {
 
 # Starts the Docker runtime, exports the image variables and starts the Compose project, returning
 # once every service is running (`up --wait`). The project outlives the test: the machine's next
-# test finds it running, and `compose up` leaves it as it is.
+# test finds it running, and `compose up` leaves it as it is, or recreates the services whose
+# configuration differs.
+#
+# Arguments, for a test restoring a checkpoint: the checkpoint's directory of service data, and the
+# directory its writable copies are made in, which the checkpointed services start from.
 start_dev_services() {
+  local checkpointed_service_data="${1:-}" restored_service_data="${2:-}"
   start_dev_services_container_runtime
   export_dev_service_variables
   if [ -z "$DEV_SERVICES_COMPOSE_FILE" ]; then
     return 0
   fi
-  local profile profile_arguments=()
+  local profile
+  DEV_SERVICES_COMPOSE_ARGUMENTS=(--project-name "$RULES_QUARKUS_COMPOSE_PROJECT" --file "$RUNFILES_DIR/$DEV_SERVICES_COMPOSE_FILE")
   for profile in "${DEV_SERVICES_COMPOSE_PROFILES[@]}"; do
-    profile_arguments+=(--profile "$profile")
+    DEV_SERVICES_COMPOSE_ARGUMENTS+=(--profile "$profile")
   done
+  if [ -n "$checkpointed_service_data" ] && [ "${#CHECKPOINTED_SERVICES[@]}" -gt 0 ]; then
+    restore_checkpointed_service_data "$checkpointed_service_data" "$restored_service_data"
+  fi
   log_dev_services_phase "Compose project starting: $RULES_QUARKUS_COMPOSE_PROJECT"
-  docker compose --project-name "$RULES_QUARKUS_COMPOSE_PROJECT" \
-    --file "$RUNFILES_DIR/$DEV_SERVICES_COMPOSE_FILE" "${profile_arguments[@]}" \
-    up --detach --wait </dev/null
+  docker compose "${DEV_SERVICES_COMPOSE_ARGUMENTS[@]}" up --detach --wait </dev/null
   log_dev_services_phase "Compose project running: $RULES_QUARKUS_COMPOSE_PROJECT"
+}
+
+# Copies each checkpointed service's data out of the checkpoint, which is read-only in the action's
+# inputs and which the service writes to, and adds the Compose file that bind-mounts the copies.
+# A recycled machine's project may still run these services, from other data: they are removed
+# first, with their anonymous volumes, so `compose up` creates them anew.
+restore_checkpointed_service_data() {
+  local checkpointed_service_data="$1" restored_service_data="$2" service
+  docker compose "${DEV_SERVICES_COMPOSE_ARGUMENTS[@]}" rm --stop --force --volumes "${CHECKPOINTED_SERVICES[@]}" </dev/null
+  rm -rf "$restored_service_data"
+  mkdir -p "$restored_service_data"
+  for service in "${CHECKPOINTED_SERVICES[@]}"; do
+    cp -r "$checkpointed_service_data/$service" "$restored_service_data/$service"
+  done
+  chmod -R u+w "$restored_service_data"
+  export RULES_QUARKUS_CHECKPOINTED_SERVICE_DATA_DIR="$restored_service_data"
+  DEV_SERVICES_COMPOSE_ARGUMENTS+=(--file "$RUNFILES_DIR/$CHECKPOINTED_SERVICE_DATA_COMPOSE_FILE")
+  log_dev_services_phase "checkpointed service data restored: ${CHECKPOINTED_SERVICES[*]}, $(du -sh "$restored_service_data" | cut -f1)"
+}
+
+# Stops each checkpointed service, which writes out its data, and copies its data directory into
+# the directory named: the test checkpoint's output, once its JVM has checkpointed. A stopped
+# container's files, its volumes' among them, are still there to copy.
+save_checkpointed_service_data() {
+  local output="$1" index service
+  if [ "${#CHECKPOINTED_SERVICES[@]}" -eq 0 ]; then
+    return 0
+  fi
+  docker compose "${DEV_SERVICES_COMPOSE_ARGUMENTS[@]}" stop --timeout 120 "${CHECKPOINTED_SERVICES[@]}" </dev/null
+  mkdir -p "$output"
+  for index in "${!CHECKPOINTED_SERVICES[@]}"; do
+    service="${CHECKPOINTED_SERVICES[$index]}"
+    docker compose "${DEV_SERVICES_COMPOSE_ARGUMENTS[@]}" cp "$service:${CHECKPOINTED_SERVICE_DATA_DIRECTORIES[$index]}" "$output/$service" </dev/null
+    # A link to a path in the container, such as the link the MySQL image's entrypoint makes on
+    # every start from its data directory to its socket, dangles here, and Bazel rejects an output
+    # directory holding one.
+    find "$output/$service" -xtype l -print -delete
+  done
+  log_dev_services_phase "checkpointed service data saved: ${CHECKPOINTED_SERVICES[*]}, $(du -sh "$output" | cut -f1)"
 }
