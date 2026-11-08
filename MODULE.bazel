@@ -56,7 +56,10 @@ soci_go_deps.module(
 soci_go_deps.archive_override(
     path = "github.com/awslabs/soci-snapshotter",
     patch_strip = 1,
-    patches = ["//quarkus/patches:soci_linux_5_15.patch"],
+    patches = [
+        "//quarkus/patches:soci_linux_5_15.patch",
+        "//quarkus/patches:soci_image_transfer_logging.patch",
+    ],
     sha256 = "27967593036260912178ff185ffb6e0370853c622bd06fce139c1d9af4a8ec3e",
     strip_prefix = "soci-snapshotter-0.16.1",
     urls = ["https://github.com/awslabs/soci-snapshotter/archive/refs/tags/v0.16.1.tar.gz"],
