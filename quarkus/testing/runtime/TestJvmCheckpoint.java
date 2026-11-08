@@ -1,11 +1,15 @@
 package com.clementguillot.quarkifier.testing.runtime;
 
+import com.sun.management.HotSpotDiagnosticMXBean;
+import java.lang.management.ManagementFactory;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
+import javax.management.JMException;
+import javax.management.ObjectName;
 import org.junit.platform.engine.TestExecutionResult;
 
 /**
@@ -62,6 +66,7 @@ final class TestJvmCheckpoint {
       return;
     }
     logEvent("the warm-up class ran; checkpointing the test JVM");
+    printNativeMemorySummary();
     try {
       org.crac.Core.checkpointRestore();
     } catch (Exception failure) {
@@ -76,6 +81,34 @@ final class TestJvmCheckpoint {
       throw new IllegalStateException("The restored JVM's environment is missing " + SELECTION_VARIABLE);
     }
     restoredSelection = Set.copyOf(splitTestClasses(selection));
+  }
+
+  /**
+   * Prints the JVM's native memory summary ({@code VM.native_memory summary}) when it tracks its
+   * native memory ({@code -XX:NativeMemoryTracking}): what the checkpoint image holds besides the
+   * heap. The checkpoint ends the JVM without running its exit, so this is the summary's one chance.
+   */
+  private static void printNativeMemorySummary() {
+    String tracking =
+        ManagementFactory.getPlatformMXBean(HotSpotDiagnosticMXBean.class)
+            .getVMOption("NativeMemoryTracking")
+            .getValue();
+    if (tracking.equals("off")) {
+      return;
+    }
+    try {
+      Object summary =
+          ManagementFactory.getPlatformMBeanServer()
+              .invoke(
+                  new ObjectName("com.sun.management:type=DiagnosticCommand"),
+                  "vmNativeMemory",
+                  new Object[] {new String[] {"summary"}},
+                  new String[] {String[].class.getName()});
+      logEvent("native memory before the checkpoint:");
+      System.out.println(summary);
+    } catch (JMException failure) {
+      throw new IllegalStateException("The JVM's native memory summary is unavailable", failure);
+    }
   }
 
   static boolean isRestored() {

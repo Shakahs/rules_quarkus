@@ -9,6 +9,7 @@ QuarkusBazelTargetGraphInfo = provider(
     fields = {
         "artifacts": "Depset of runtime artifact Files described by this target graph.",
         "coordinate_keys": "Depset of groupId:artifactId keys in this target graph.",
+        "maven_artifacts": "Depset of (Maven repository path, runtime JAR File) pairs.",
         "deployment_artifacts": "Depset of artifact Files in local deployment graphs.",
         "deployment_fragments": "Depset of fragments in local deployment graphs.",
         "fragments": "Depset of runtime JSON fragments for this target graph.",
@@ -88,7 +89,7 @@ def _coordinates(group_id, artifact_id, version):
 def _coordinate_key(group_id, artifact_id):
     return group_id + ":" + artifact_id
 
-def _maven_coordinate_keys(ctx):
+def _maven_coordinates(ctx):
     coordinates = []
     if hasattr(ctx.rule.attr, "maven_coordinates"):
         coordinates.append(ctx.rule.attr.maven_coordinates)
@@ -98,12 +99,26 @@ def _maven_coordinate_keys(ctx):
             for tag in ctx.rule.attr.tags
             if tag.startswith("maven_coordinates=")
         ])
+    return unique(coordinates)
+
+def _maven_coordinate_keys(ctx):
     keys = []
-    for coordinate in coordinates:
+    for coordinate in _maven_coordinates(ctx):
         parts = coordinate.split(":")
         if len(parts) >= 2:
             keys.append(_coordinate_key(parts[0], parts[1]))
     return keys
+
+def maven_repository_path(coordinate):
+    """The repository path of a rules_jvm_external Maven coordinate, including its version/classifier."""
+    parts = coordinate.split(":")
+    if len(parts) not in [3, 4, 5]:
+        fail("Invalid Maven coordinate: " + coordinate)
+    group, artifact = parts[:2]
+    version = parts[-1]
+    extension = parts[2] if len(parts) > 3 else "jar"
+    classifier = parts[3] if len(parts) == 5 else ""
+    return "{}/{}/{}/{}-{}{}.{}".format(group.replace(".", "/"), artifact, version, artifact, version, "-" + classifier if classifier else "", extension)
 
 def _canonical_workspace_output(ctx, target, output_jars, suffix = ""):
     if target.label.workspace_name:
@@ -244,6 +259,8 @@ def _application_model_aspect_impl(target, ctx):
     transitive_fragments = [graph.fragments for graph in child_graphs]
     transitive_artifacts = [graph.artifacts for graph in child_graphs]
     transitive_coordinate_keys = [graph.coordinate_keys for graph in child_graphs]
+    transitive_maven_artifacts = [graph.maven_artifacts for graph in child_graphs]
+    direct_maven_artifacts = []
     deployment_fragments = [graph.deployment_fragments for graph in child_graphs]
     deployment_artifacts = [graph.deployment_artifacts for graph in child_graphs]
     local_deployments = []
@@ -273,6 +290,10 @@ def _application_model_aspect_impl(target, ctx):
         transitive_fragments.append(facts.extra_transitive_fragments)
         transitive_artifacts.append(facts.extra_transitive_artifacts)
         transitive_coordinate_keys.append(facts.extra_transitive_coordinate_keys)
+        transitive_maven_artifacts.extend([
+            graph.maven_artifacts
+            for graph in _graphs_for_attr(ctx, "runtime") + _graphs_for_attr(ctx, "deployment")
+        ])
         deployment_fragments.append(facts.extra_deployment_fragments)
         deployment_artifacts.append(facts.extra_deployment_artifacts)
         local_deployments.extend(facts.local_deployments)
@@ -281,6 +302,9 @@ def _application_model_aspect_impl(target, ctx):
         direct_coordinate_keys.extend(_maven_coordinate_keys(ctx))
         root_edges = edges
         runtime_outputs = target[JavaInfo].runtime_output_jars
+        for coordinate in _maven_coordinates(ctx):
+            if len(runtime_outputs) == 1:
+                direct_maven_artifacts.append((maven_repository_path(coordinate), runtime_outputs[0]))
         workspace_outputs = _canonical_workspace_output(ctx, target, runtime_outputs)
         direct_fragments.append(_target_fragment(
             ctx,
@@ -301,6 +325,7 @@ def _application_model_aspect_impl(target, ctx):
         QuarkusBazelTargetGraphInfo(
             artifacts = depset(direct = direct_artifacts, transitive = transitive_artifacts),
             coordinate_keys = depset(direct = direct_coordinate_keys, transitive = transitive_coordinate_keys),
+            maven_artifacts = depset(direct = direct_maven_artifacts, transitive = transitive_maven_artifacts),
             deployment_artifacts = depset(transitive = deployment_artifacts),
             deployment_fragments = depset(transitive = deployment_fragments),
             fragments = depset(direct = direct_fragments, transitive = transitive_fragments),

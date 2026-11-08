@@ -3,11 +3,10 @@ set -euo pipefail
 
 RUNFILES_DIR="${RUNFILES_DIR:-${TEST_SRCDIR:-${BASH_SOURCE[0]}.runfiles}}"
 RUNFILES_DIR=$(cd "$RUNFILES_DIR" && pwd)
+export RUNFILES_DIR
 WORKSPACE_DIR="${RUNFILES_DIR}/%{workspace}"
-%{runfiles_env}
 JAVA="${WORKSPACE_DIR}/%{java_home}/bin/java"
 TOOL_JAR="${WORKSPACE_DIR}/%{tool_jar}"
-ZSTD="${WORKSPACE_DIR}/%{zstd}"
 TEST_JVM_MAIN=com.clementguillot.quarkifier.testing.runtime.TestJvmEntryPoint
 
 # The test JVM reads everything at fixed paths, the same in the test checkpoint action and in each
@@ -17,28 +16,29 @@ TEST_JVM_ROOT=/tmp/rules-quarkus
 # The action's runfiles, bind-mounted.
 RUNTIME_RUNFILES_DIR="$TEST_JVM_ROOT/runfiles"
 RUNTIME_WORKSPACE_DIR="$RUNTIME_RUNFILES_DIR/%{workspace}"
+# The test's environment, its runfiles paths under that mount: the same values in the checkpointed
+# JVM and the JVM restored from it, which reads its runfiles through the mount.
+%{runfiles_env}
 RUNTIME_JAVA="$RUNTIME_WORKSPACE_DIR/%{java_home}/bin/java"
 # The JVM's application model, its class path and its working directory, the project Quarkus
 # writes below; the JVM's temporary files, which Quarkus writes while it augments, are here too, so
 # the checkpoint holds them.
 RUNTIME_DIR="$TEST_JVM_ROOT/runtime"
 RUNTIME_TMPDIR="$RUNTIME_DIR/tmp"
-# The JDK's checkpoint image, as Warp writes it and reads it: core.img, which it memory-maps on
-# restore, and engine.
-CHECKPOINT_IMAGE_DIR="$TEST_JVM_ROOT/checkpoint"
 TEST_JVM_TMPDIR="$TEST_JVM_ROOT/tmp"
 TEST_JVM_OUTPUTS_DIR="$TEST_JVM_ROOT/outputs"
 TEST_JVM_LOG="$TEST_JVM_ROOT/test-jvm.log"
-# A restoring test's writable copies of the checkpointed services' data, which those services start
-# from.
-RESTORED_SERVICE_DATA_DIR="$TEST_JVM_ROOT/services"
 # The JVM's JUnit XML reports. The checkpointed JVM's report listener holds this path, and writes
 # the restoring action's reports there.
 REPORTS_DIR="$TEST_JVM_ROOT/reports"
+CHECKPOINT_CACHE_DIR="$TEST_JVM_ROOT/checkpoints"
+CHECKPOINT_LZ4="$WORKSPACE_DIR/%{checkpoint_lz4}"
+CHECKPOINT_TAR="$WORKSPACE_DIR/%{checkpoint_tar}"
+CHECKPOINT_B3SUM="$WORKSPACE_DIR/%{checkpoint_b3sum}"
+source "$WORKSPACE_DIR/%{checkpoint_image_helper}"
 
-# The checkpoint action names its output directory, which receives core.img zstd-compressed, engine,
-# the runtime directory as is and the checkpointed services' data directories; a test with a
-# checkpoint reads them from that directory in its inputs; any other test starts its JVM.
+# The declared output holds the LZ4-compressed Warp image, the runtime directory and services'
+# data. Warp writes and maps its uncompressed image on the executor's larger scratch disk.
 CHECKPOINT="%{checkpoint}"
 if [ -n "${QUARKUS_TEST_CHECKPOINT_DIR:-}" ]; then
   LAUNCH_MODE=checkpoint
@@ -49,6 +49,14 @@ elif [ -n "$CHECKPOINT" ]; then
   CHECKPOINT_INPUT="$WORKSPACE_DIR/$CHECKPOINT"
 else
   LAUNCH_MODE=start
+fi
+if [ "$LAUNCH_MODE" != start ]; then
+  for checkpoint_tool in "$CHECKPOINT_LZ4" "$CHECKPOINT_TAR" "$CHECKPOINT_B3SUM"; do
+    if [ ! -f "$checkpoint_tool" ] || [ ! -x "$checkpoint_tool" ]; then
+      echo "ERROR: checkpoint_lz4, checkpoint_tar and checkpoint_b3sum must name executable tools" >&2
+      exit 1
+    fi
+  done
 fi
 if [ -z "${TEST_TMPDIR:-}" ]; then
   echo "ERROR: TEST_TMPDIR is not set; Quarkus tests run through 'bazel test'" >&2
@@ -63,33 +71,75 @@ log_launcher_phase() {
 mkdir -p "$TEST_JVM_ROOT" "$TEST_TMPDIR"
 
 # The container services the test runs beside (quarkus_dev_services): the Docker runtime, the
-# images' variables and the Compose project, every service running before the JVM starts. A
-# restored JVM connects to them at once; an augmenting one discovers only those already running. A
-# restored JVM's application expects the data its startup wrote in the checkpoint action: the
+# images' variables and the Compose project. An augmenting JVM discovers already-running services.
+# A restoring JVM starts beside Compose and waits in its first application CRaC restore callback.
+# Its application expects the data its startup wrote in the checkpoint action: the
 # checkpointed services start from the checkpoint's copy of their data.
 DEV_SERVICES_SCRIPT="%{dev_services_script}"
 if [ -n "$DEV_SERVICES_SCRIPT" ]; then
   source "$RUNFILES_DIR/$DEV_SERVICES_SCRIPT"
-  if [ "$LAUNCH_MODE" = restore ]; then
-    start_dev_services "$CHECKPOINT_INPUT/services" "$RESTORED_SERVICE_DATA_DIR"
-  else
-    start_dev_services
+  case "$LAUNCH_MODE" in
+    checkpoint) start_dev_services checkpoint "$CHECKPOINT_OUTPUT/services" ;;
+    restore) export_dev_service_variables ;;
+    *) start_dev_services ;;
+  esac
+fi
+# A recycled VM still holds the previous action's runfiles mount, and a restoring action's runtime
+# directory mount.
+for previous_mount in "$RUNTIME_RUNFILES_DIR" "$RUNTIME_DIR"; do
+  if mountpoint -q "$previous_mount"; then
+    umount --lazy "$previous_mount"
   fi
-fi
-# A recycled VM still holds the previous action's runfiles mount.
-if mountpoint -q "$RUNTIME_RUNFILES_DIR"; then
-  umount --lazy "$RUNTIME_RUNFILES_DIR"
-fi
-rm -rf "$RUNTIME_DIR" "$CHECKPOINT_IMAGE_DIR" "$TEST_JVM_TMPDIR" "$TEST_JVM_OUTPUTS_DIR" "$TEST_JVM_LOG" "$REPORTS_DIR"
+done
+rm -rf "$RUNTIME_DIR" "$TEST_JVM_TMPDIR" "$TEST_JVM_OUTPUTS_DIR" "$TEST_JVM_LOG" "$REPORTS_DIR"
 mkdir -p "$RUNTIME_RUNFILES_DIR" "$TEST_JVM_TMPDIR" "$TEST_JVM_OUTPUTS_DIR" "$REPORTS_DIR"
 mount --bind "$RUNFILES_DIR" "$RUNTIME_RUNFILES_DIR"
 log_launcher_phase "$LAUNCH_MODE; $(nproc) processors; runfiles $RUNFILES_DIR mounted at $RUNTIME_RUNFILES_DIR"
-release_runfiles_mount() {
+release_test_jvm_resources() {
   local status=$?
+  if [ -n "${dev_services_pid:-}" ]; then
+    kill "$dev_services_pid" 2>/dev/null || true
+    wait "$dev_services_pid" 2>/dev/null || true
+  fi
+  if [ -n "${test_jvm_pid:-}" ] && kill -0 "$test_jvm_pid" 2>/dev/null; then
+    log_launcher_phase "stopping test JVM pid=$test_jvm_pid"
+    kill -TERM "$test_jvm_pid" 2>/dev/null || true
+    wait "$test_jvm_pid" 2>/dev/null || true
+  fi
+  if [ -n "${checkpoint_capture_dir:-}" ]; then
+    rm -rf "$checkpoint_capture_dir"
+  fi
+  if [ -n "${dev_services_ready_fd:-}" ]; then
+    exec {dev_services_ready_fd}>&-
+    rm -f "$QUARKUS_TEST_DEV_SERVICES_READY_PIPE"
+  fi
+  if [ -n "$DEV_SERVICES_SCRIPT" ]; then
+    if ! stop_dev_services && [ "$status" -eq 0 ]; then
+      status=1
+    fi
+  fi
+  if mountpoint -q "$RUNTIME_DIR"; then
+    umount "$RUNTIME_DIR"
+  fi
   umount "$RUNTIME_RUNFILES_DIR"
   exit "$status"
 }
-trap release_runfiles_mount EXIT
+trap release_test_jvm_resources EXIT
+
+# The JVM's runtime directory: the checkpoint's runtime/, mounted. The checkpointed JVM writes it in
+# the checkpoint action's output; the restored JVM finds there, in its action's inputs, the files it
+# has open or mapped, and goes on writing to them: a Firecracker action's inputs are a disk image
+# the executor builds for the action, so nothing written there reaches the cache.
+case "$LAUNCH_MODE" in
+  checkpoint) checkpoint_runtime_dir="$CHECKPOINT_OUTPUT/runtime" ;;
+  restore) checkpoint_runtime_dir="$CHECKPOINT_INPUT/runtime" ;;
+  *) checkpoint_runtime_dir="" ;;
+esac
+mkdir -p "$RUNTIME_DIR"
+if [ -n "$checkpoint_runtime_dir" ]; then
+  mkdir -p "$checkpoint_runtime_dir"
+  mount --bind "$checkpoint_runtime_dir" "$RUNTIME_DIR"
+fi
 
 # The test JVM, in the background so the TERM trap runs while it is waited for, its output in its
 # log. Its environment is the action's, with the runfiles where the JVM reads them, and Bazel's test
@@ -97,6 +147,9 @@ trap release_runfiles_mount EXIT
 # augments the suite's applications there, reading their configuration.
 launch_test_jvm() {
   (
+    if [ -n "${dev_services_ready_fd:-}" ]; then
+      exec {dev_services_ready_fd}>&-
+    fi
     cd "$RUNTIME_DIR/project"
     export RUNFILES_DIR="$RUNTIME_RUNFILES_DIR"
     export JAVA_RUNFILES="$RUNFILES_DIR"
@@ -145,6 +198,16 @@ await_test_jvm() {
   set +e
   wait "$test_jvm_pid"
   test_jvm_status=$?
+  if [ -n "${dev_services_pid:-}" ]; then
+    # A JVM that exits before readiness must not leave Compose or its signal writer running.
+    kill "$dev_services_pid" 2>/dev/null || true
+    wait "$dev_services_pid"
+    dev_services_status=$?
+    dev_services_pid=""
+    if [ "$dev_services_status" -ne 0 ] && [ "$test_jvm_status" -eq 0 ]; then
+      test_jvm_status=1
+    fi
+  fi
   wait "$test_jvm_log_stream_pid"
   set -e
   trap - TERM
@@ -180,6 +243,9 @@ export QUARKUS_TEST_FAIL_FAST=%{fail_fast}
 export QUARKUS_TEST_FAIL_IF_NO_TESTS=%{fail_if_no_tests}
 case "$LAUNCH_MODE" in
   checkpoint)
+    mkdir -p "$CHECKPOINT_CACHE_DIR"
+    checkpoint_capture_dir=$(mktemp -d "$CHECKPOINT_CACHE_DIR/.capture.XXXXXX")
+    CHECKPOINT_IMAGE_DIR="$checkpoint_capture_dir/image"
     prepare_test_jvm
     # The JVM runs the suite's warm-up class, which starts its application, and checkpoints before
     # the next class, then exits (TestJvmEntryPoint). The JVM's flags are its own, the declared build properties and
@@ -199,35 +265,42 @@ case "$LAUNCH_MODE" in
     start_test_jvm_deadline "$QUARKUS_TEST_CHECKPOINT_TIMEOUT_SECONDS"
     await_test_jvm
     stop_test_jvm_deadline
-    if [ ! -d "$CHECKPOINT_IMAGE_DIR" ] || [ -z "$(ls -A "$CHECKPOINT_IMAGE_DIR")" ]; then
+    if [ ! -s "$CHECKPOINT_IMAGE_DIR/core.img" ]; then
       echo "ERROR: the test JVM exited with $test_jvm_status without checkpointing" >&2
       exit 1
     fi
-    # core.img, zstd level 3 on a compression thread per online CPU, engine as is, and the runtime
-    # directory as is: the JVM's application model and working directory, and the files Quarkus
-    # and its libraries wrote into its temporary directory, such as native libraries copied out of
-    # their jars, which the restored JVM still has open or mapped at their paths.
-    "$ZSTD" -3 -T0 -q "$CHECKPOINT_IMAGE_DIR/core.img" -o "$CHECKPOINT_OUTPUT/core.img.zst"
-    cp "$CHECKPOINT_IMAGE_DIR/engine" "$CHECKPOINT_OUTPUT/engine"
-    cp -a "$RUNTIME_DIR" "$CHECKPOINT_OUTPUT/runtime"
     # The data the application's startup wrote into the checkpointed services, such as its
-    # migrated databases, which the restored application expects.
+    # migrated databases, which the restored application expects, written out into the output.
     if [ -n "$DEV_SERVICES_SCRIPT" ]; then
-      save_checkpointed_service_data "$CHECKPOINT_OUTPUT/services"
+      stop_checkpointed_services "$CHECKPOINT_OUTPUT/services"
     fi
-    log_launcher_phase "test JVM checkpointed: $(du -sh "$CHECKPOINT_IMAGE_DIR/core.img" | cut -f1) core.img, $(du -sh "$CHECKPOINT_OUTPUT/core.img.zst" | cut -f1) compressed, $(du -sh "$CHECKPOINT_OUTPUT/runtime" | cut -f1) runtime directory"
+    log_launcher_phase "test JVM checkpointed: $(du -sh "$CHECKPOINT_IMAGE_DIR/core.img" | cut -f1) core.img, $(du -sh "$CHECKPOINT_OUTPUT/runtime" | cut -f1) runtime directory"
+    compress_checkpoint_image "$CHECKPOINT_IMAGE_DIR" "$CHECKPOINT_OUTPUT" "$CHECKPOINT_CACHE_DIR"
+    rm -rf "$checkpoint_capture_dir"
     exit 0
     ;;
   restore)
-    log_launcher_phase "decompressing the checkpoint's core.img"
-    mkdir -p "$CHECKPOINT_IMAGE_DIR"
-    "$ZSTD" -d -q "$CHECKPOINT_INPUT/core.img.zst" -o "$CHECKPOINT_IMAGE_DIR/core.img"
-    ln -s "$CHECKPOINT_INPUT/engine" "$CHECKPOINT_IMAGE_DIR/engine"
-    # The runtime directory, back at the path the restored JVM has its files open or mapped at.
-    cp -a "$CHECKPOINT_INPUT/runtime" "$RUNTIME_DIR"
+    restore_checkpoint_image "$CHECKPOINT_INPUT" "$CHECKPOINT_CACHE_DIR"
     export QUARKUS_TEST_SELECTION=%{test_selection}
+    if [ -n "$DEV_SERVICES_SCRIPT" ]; then
+      export QUARKUS_TEST_DEV_SERVICES_READY_PIPE="$TEST_JVM_TMPDIR/dev-services-ready"
+      mkfifo "$QUARKUS_TEST_DEV_SERVICES_READY_PIPE"
+      # Keep the pipe open until JVM exit: readiness can arrive before its restore hook reads.
+      # The JVM does not inherit this descriptor; its hook opens the pipe after restore.
+      exec {dev_services_ready_fd}<>"$QUARKUS_TEST_DEV_SERVICES_READY_PIPE"
+    fi
     launch_test_jvm -XX:CRaCRestoreFrom="$CHECKPOINT_IMAGE_DIR"
     log_launcher_phase "test JVM pid=$test_jvm_pid restoring the suite's started application"
+    if [ -n "$DEV_SERVICES_SCRIPT" ]; then
+      (
+        # Failure must terminate the JVM waiting for readiness, rather than resume its services.
+        trap 'status=$?; if [ "$status" -ne 0 ]; then log_launcher_phase "Dev Services startup failed with $status"; kill -TERM "$test_jvm_pid" 2>/dev/null || true; fi' EXIT
+        start_dev_services restore "$CHECKPOINT_INPUT/services"
+        log_launcher_phase "Dev Services ready; signalling the application restore hook"
+        printf 1 >&"$dev_services_ready_fd"
+      ) &
+      dev_services_pid=$!
+    fi
     ;;
   start)
     prepare_test_jvm

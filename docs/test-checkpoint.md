@@ -7,9 +7,9 @@ augmenting an application for each test profile and test resource, starting the 
 warming the JVM's code. A `quarkus_test_checkpoint` pays it once. A Bazel action runs the suite's
 warm-up class, then checkpoints the JVM with the JDK's Warp engine (CRaC, `-XX:CRaCEngine=warp`)
 while the warm-up class's application is still running. The output is a directory holding the
-image's `core.img` zstd-compressed, its `engine` file and the JVM's runtime directory as is. Each
-test that names the checkpoint decompresses `core.img` from its inputs, puts the runtime directory
-back at its path, restores the JVM, and runs its own class in the running application.
+image compressed with `lz4 -T0` (`image.tar.lz4`) and the JVM's runtime directory as is.
+Each test that names the checkpoint puts the runtime directory back at its path, restores the JVM
+from an unpacked image on executor scratch, and runs its own class in the running application.
 
 ## Declaring it
 
@@ -46,8 +46,14 @@ and its JVM `-Xmx30g -XX:CRaCMaxHeapSizeBeforeCheckpoint=8g`. The JVM uses 8 GB 
 A restored JVM's limit is the larger of 8 GB and its machine's ergonomic heap size, up to 30 GB
 (G1's `after_restore` in the CRaC JDK) (`checkpoint_jvm_flags`, after the suite's `jvm_flags`; every restoring test
 restores that heap): it augments every
-application of the suite, starts the warm-up class's application, writes the image and compresses
-it, once for every class of the suite.
+application of the suite, starts the warm-up class's application and writes the image, once for
+every class of the suite.
+
+Warp writes the uncompressed image on the executor's scratch disk. The launcher archives all its
+files with tar and compresses the archive with `lz4 -T0` into the declared output. Only the
+compressed image, runtime directory and services' data need to fit on the action's workspace disk.
+The test rule's `checkpoint_lz4`, `checkpoint_tar` and `checkpoint_b3sum` attributes declare the
+executables and their runfiles; this repository obtains them from `bazel_linux_packages`.
 
 Choose as the warm-up class a short class that uses the test profile and test resources most of
 the suite's classes use. Those classes then run in the application it started.
@@ -81,7 +87,7 @@ the container CLI the Dev Services need. The launcher:
 2. writes the test JVM's application model and arguments (the Quarkifier's `test-runtime` step,
    below);
 3. starts `TestJvmEntryPoint checkpoint <warm-up class> <the suite's classes>` with the test's JVM
-   flags, `-XX:CRaCEngine=warp -XX:CRaCCheckpointTo=/tmp/rules-quarkus/checkpoint
+   flags, `-XX:CRaCEngine=warp -XX:CRaCCheckpointTo=<scratch directory>/image
    -XX:CPUFeatures=generic`, the resource policies, and
    `-Djunit.quarkus.orderer.secondary-orderer=...WarmUpClassOrderer`;
 4. inside one JUnit execution:
@@ -92,23 +98,36 @@ the container CLI the Dev Services need. The launcher:
      (`junit.jupiter.extensions.autodetection.include`, in this execution alone).
    - The warm-up class runs, which starts its application.
    - When the next class is evaluated, the condition calls `org.crac.Core.checkpointRestore()`.
+     Just before, a JVM given `-XX:NativeMemoryTracking` prints its native memory summary
+     (`VM.native_memory summary`): the checkpoint ends the JVM without running its exit.
      Quarkus's CRaC support (`-Dquarkus.package.jar.crac.enabled=true`) stops the Vert.x HTTP
      server before the checkpoint and starts it again after the restore.
-   - Warp writes the image (`core.img`, `engine`) and stops the JVM.
-5. writes into the action's output directory:
-   - `core.img` as `core.img.zst` (zstd level 3, a compression thread per online CPU, from
-     bazel_lib's zstd toolchain), and `engine` as is. The image is written on the VM's scratch disk
-     first: a Firecracker action's workspace disk, where Bazel outputs go, holds its inputs and
-     about 2 GB besides, less than the image;
-   - `runtime/`, the runtime directory as is. It holds the files Quarkus and its libraries wrote
-     before the checkpoint, which the restored JVM still has open or mapped: brotli4j's native
-     library, which it copies out of its jar into the JVM's temporary directory and loads from
-     there, Quarkus's log file, Narayana's object store and the extracted webjars;
-   - `services/<service>`, the data directory of each service the `dev_services` name in
-     `checkpointed_service_data`. The application's startup wrote it before the checkpoint, for
-     example the databases its Flyway migrations and Hibernate schema updates changed. The launcher
-     stops those services (`docker compose stop`) and copies each directory out of its stopped
-     container (`docker compose cp`).
+   - Warp writes the image (`core.img`, `engine`) onto executor scratch and stops
+     the JVM.
+5. stops the checkpointed services (`docker compose stop --timeout 120`), logs each container's
+   exit code, OOM status, stop signal, timestamps and shutdown output, then saves their data.
+   Every container must have exited with code zero, without an OOM or runtime error. A failed
+   shutdown, including a forced kill after the stop timeout, fails capture before any data is copied.
+6. compresses the image into `image.tar.lz4` using `lz4 -T0` and retains the original image on
+   scratch under the compressed archive's BLAKE3 digest.
+
+The JVM writes its runtime directly into the output directory. Service data is captured after
+the services stop.
+
+- `runtime/` is bind-mounted at `/tmp/rules-quarkus/runtime` before the JVM's application model
+  is written, so it is the JVM's runtime directory. It holds the files Quarkus and its libraries
+  wrote before the checkpoint, which the restored JVM still has open or mapped: brotli4j's native
+  library, which it copies out of its jar into the JVM's temporary directory and loads from there,
+  Quarkus's log file, Narayana's object store, the extracted webjars and Playwright's driver.
+- `services/<service>` is the data directory of each service the `dev_services` name in
+  `checkpointed_service_data`, which the application's startup wrote, for example the databases its
+  Flyway migrations and Hibernate schema updates changed. The `quarkus_dev_services` target's
+  `prebaked_service_data` names declared Bazel directories. The generated Compose file bind-mounts
+  these inputs directly at the services' data paths, overriding image-declared volumes without
+  Docker populating a volume. Once the services stop, the launcher saves their modified
+  directories into `services/<service>` in the checkpoint output. Restoring tests bind-mount that
+  output from their own inputs. Firecracker gives each action its own input disk, so database
+  writes do not change cached inputs. These writable input mounts are intended for REAPI tests.
 
 Generic CPU features let a test action on another executor's CPU restore the image.
 
@@ -171,20 +190,47 @@ implementation), and the restored application opens new ones.
 A `quarkus_test` with `checkpoint` set:
 
 1. starts its `dev_services` with the checkpoint's service data. It removes the checkpointed services
-   a recycled VM still runs, with their anonymous volumes. It copies each `services/<service>` to
-   `/tmp/rules-quarkus/services/<service>` and makes it writable, because the service writes to it
-   and the checkpoint is read-only in the action's inputs. It then adds the `quarkus_dev_services`
-   target's generated Compose file, which bind-mounts each copy at the service's data directory, to
-   `compose up`. The restored application therefore finds the data it left in the checkpoint
-   action;
-2. decompresses `core.img.zst` from its inputs into `/tmp/rules-quarkus/checkpoint/core.img` and
-   links `engine` there: Warp memory-maps `core.img` on restore, so it is a regular file. It copies
-   `runtime/` to `/tmp/rules-quarkus/runtime`, where Warp reopens the files the JVM had open or
-   mapped, and where the restored JVM goes on writing;
+   a recycled VM still runs, stopping them at once, with their anonymous volumes. It then adds the `quarkus_dev_services`
+   target's generated Compose file, which bind-mounts each `services/<service>` in the action's
+   inputs at the service's data directory, to `compose up`. The service writes to it in place: a
+   Firecracker action's inputs are a disk image the executor builds for the action, so nothing
+   written there reaches the cache. The restored application therefore finds the data it left in
+   the checkpoint action. `compose up --wait` returns once a service without a healthcheck runs,
+   and the restored application would connect at once, where a starting one waits. The launcher
+   starts Docker and Compose concurrently with JVM restoration and waits for each service's
+   `io.quarkus.devservices.compose.wait_for.logs` line, which a whole line of its log matches,
+   as Quarkus does. Only then does it signal the restoring JVM through a named pipe;
+2. bind-mounts `runtime/` in its inputs at `/tmp/rules-quarkus/runtime`, where Warp reopens the
+   files the JVM had open or mapped, and where the restored JVM goes on writing. As with the
+   services' data, nothing written there reaches the cache;
 3. exports its class selection (`QUARKUS_TEST_SELECTION`), reports directory
    (`QUARKUS_TEST_REPORTS_DIR`), `QUARKUS_TEST_FAIL_FAST` and `QUARKUS_TEST_FAIL_IF_NO_TESTS`;
-4. starts the JDK with `-XX:CRaCRestoreFrom=/tmp/rules-quarkus/checkpoint`. The JDK updates
-   `System.getenv()` on restore, so the restored JVM reads the action's environment.
+4. hashes `image.tar.lz4` with BLAKE3 and reuses the unpacked image at
+   `/tmp/rules-quarkus/checkpoints/<digest>` if present. Otherwise it decompresses into a temporary
+   directory on scratch and renames that directory into place only after extraction completes.
+   It logs whether it reused or unpacked the checkpoint. The image remains there after the test
+   for reuse whenever executor scratch survives between actions;
+5. starts the JDK with `-XX:CRaCRestoreFrom=<unpacked image on scratch>`, from which Warp
+   memory-maps `core.img`. The JDK updates `System.getenv()` on restore, so the restored JVM reads
+   the action's environment.
+
+`TestJvmEntryPoint` registers `DevServiceRestoreReadiness` with the global CRaC context before
+starting Quarkus or its test resources. CRaC invokes `afterRestore` in registration order, so this
+hook waits for the launcher's readiness signal before Quarkus's HTTP server and subsequent
+application restore callbacks resume. It logs when the wait starts and its elapsed milliseconds
+when readiness arrives. This measures the remaining readiness delay after the JVM has restored,
+while Docker startup, image pulls and database startup have run concurrently with restoration.
+The pipe is created afresh in each test action; no pipe descriptor is checkpointed or inherited
+by the restoring JVM. The launcher retains the pipe until JVM exit, so an early readiness signal
+is kept for a JVM still restoring. A service startup failure terminates the waiting JVM.
+
+This orders CRaC callbacks; ordinary checkpointed background threads can run before the
+callbacks finish. Components using Dev Services on those threads must suspend their work in
+`beforeCheckpoint` and resume it in their own `afterRestore`, using the component's lifecycle
+API. Services intentionally disabled by a test profile do not need restoration hooks.
+A readiness wait cannot repair a checkpointed network client whose transport
+does not support restoration; that client must close and recreate its transport through its
+own lifecycle integration.
 
 The JUnit execution then goes on. `WarmUpCheckpointCondition` enables the selected classes and
 disables the rest. A selected class with the warm-up class's profile and resources runs in the
@@ -199,6 +245,12 @@ run.
   checkpoint`), because JUnit's XML report would otherwise list it as a test with no outcome.
 
 The JVM writes the JUnit XML, prints the summary, and exits with the selected classes' result.
+The launcher waits for that process to exit, then cleanly stops SQL Server and MySQL using the
+same shutdown verification as checkpoint capture, and stops the remaining Compose containers.
+Only then does it unmount the runtime and runfiles. Running containers must not retain workspace
+bind mounts: BuildBuddy refuses to recycle a VM while its workspace device remains busy.
+Docker, the downloaded images, and BLAKE3-identified unpacked checkpoints remain on scratch for
+the next action. Teardown failure fails the action.
 Nothing the action writes reaches its inputs.
 
 A `quarkus_test` without a checkpoint starts the same JVM directly (`TestJvmEntryPoint run`).
@@ -210,16 +262,24 @@ services start, each by the variable the Compose file and the application's conf
 and the Compose project they run in. The rule writes one script (`dev_services.sh.tpl`), which
 every launcher sources:
 
-- The test launchers call `start_dev_services` before the JVM starts. On a machine that already
+- The test launchers call `start_dev_services` before a new JVM starts, or concurrently with a
+  JVM restoring a checkpoint, whose first application restore hook waits for readiness. On a machine that already
   runs a Docker daemon without the SOCI snapshotter, a developer's, it uses that daemon. Otherwise
   it starts the guest's SOCI Docker runtime. It then exports each image variable as
   `<image_repository>@<digest>` and the project's name as `RULES_QUARKUS_COMPOSE_PROJECT` (the
   prefix, then 16 hex digits of each of the project's images' digests). Last, it runs
   `docker compose --project-name ... --profile ... up --detach --wait`, so every service is running
-  before the JVM starts.
+  before application startup or application restore callbacks resume.
 - `quarkus_app`'s dev launcher calls `export_dev_service_variables`, which exports the same
   variables. Dev mode's own Dev Services start their containers, and its continuous tests find the
   tests' project by its name.
+
+SOCI's debug log (`soci.log` in test outputs) records completed registry transfers with
+`pull_mode`, layer `digest`, compressed payload `size` in bytes, `latency_ms` and
+`download_mib_per_second`. Lazy range reads log the bytes actually copied from the HTTP response;
+parallel full-layer downloads log the completed layer size and include its image `ref`. These
+are individual transfer rates, including request and body-read time, rather than aggregate
+image throughput. Concurrent transfers overlap, so their elapsed times must not be added.
 
 Quarkus discovers and starts a Compose project's services while it augments, and the running
 application keeps the addresses it found. Those addresses must be the same in every VM restoring
@@ -241,8 +301,6 @@ everything at the same paths in the checkpoint action and in every restoring act
 | `/tmp/rules-quarkus/tmp` | the JVM's `TEST_TMPDIR` |
 | `/tmp/rules-quarkus/outputs` | the JVM's `TEST_UNDECLARED_OUTPUTS_DIR` |
 | `/tmp/rules-quarkus/test-jvm.log` | the JVM's output, streamed into the action's output |
-| `/tmp/rules-quarkus/services` | a restoring test's writable copies of the checkpointed services' data, bind-mounted into their containers |
-
 The launcher exports the JVM's `TEST_WORKSPACE`, so the checkpoint action, which Bazel gives no test
 environment, resolves runfiles as a test does.
 

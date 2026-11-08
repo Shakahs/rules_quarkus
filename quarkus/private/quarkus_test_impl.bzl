@@ -120,8 +120,8 @@ _TEST_JVM_FLAGS = [
 QuarkusTestCheckpointInfo = provider(
     doc = "A test checkpoint: a test JVM that has run a suite's warm-up class, its application started.",
     fields = {
-        "directory": "The checkpoint: a directory holding Warp's core.img zstd-compressed, " +
-                     "core.img.zst, its engine file as is, and runtime/, the JVM's runtime " +
+        "directory": "The checkpoint: a directory holding image.tar.lz4, the compressed Warp " +
+                     "image, and runtime/, the JVM's runtime " +
                      "directory as is: its application model, its working directory and the files " +
                      "Quarkus wrote before the checkpoint.",
     },
@@ -136,7 +136,6 @@ QuarkusTestClassesDirectoryInfo = provider(
 )
 
 _COPY_TO_DIRECTORY_TOOLCHAIN_TYPE = "@bazel_lib//lib:copy_to_directory_toolchain_type"
-_ZSTD_TOOLCHAIN_TYPE = "@bazel_lib//lib:zstd_toolchain_type"
 
 def _single_class_directory(rule_name, dep):
     """The one canonical class directory the model describes `dep` by."""
@@ -352,13 +351,43 @@ def _write_artifact_paths_file(ctx, files, replacements = {}):
     ctx.actions.write(output = output, content = "\n".join(lines) + "\n")
     return output
 
-def _test_environment(ctx):
+def resolve_maven_artifact_replacements(artifacts, runtime_classpath, maven_artifacts):
+    """Reuses runtime JARs for deployment/conditional catalog copies of the same Maven artifact.
+
+    The aspect supplies full Maven repository paths from declared coordinates, including
+    version, classifier and type. A filename match alone cannot establish artifact identity.
+    """
+    runtime_paths = {file.path: True for file in runtime_classpath}
+    runtime_by_coordinate = {}
+    for coordinate_path, file in maven_artifacts:
+        if file.path not in runtime_paths:
+            continue
+        previous = runtime_by_coordinate.get(coordinate_path)
+        if previous != None and previous.path != file.path:
+            fail("Multiple runtime files for Maven artifact {}: {} and {}".format(coordinate_path, previous.path, file.path))
+        runtime_by_coordinate[coordinate_path] = file
+    replacements = {}
+    for file in artifacts:
+        for marker in ["/deployment/jars/", "/conditional/jars/"]:
+            if marker in file.path:
+                replacement = runtime_by_coordinate.get(file.path.split(marker, 1)[1])
+                if replacement != None:
+                    replacements[file.path] = replacement
+                break
+    return replacements
+
+def _test_environment(ctx, workspace_variable = "WORKSPACE_DIR"):
     """The declared environment, and shell lines exporting it with absolute runfiles paths.
 
     A `$(rootpath <label>)` or `$(location <label>)` of a `data` label in a value is that label's
     runfiles path. Bazel exports it relative to the runfiles tree, where a test starts, but the
     test JVM runs from a project directory of its own, so the launcher exports each such value
     again with every path made absolute. Other expressions are refused.
+
+    Args:
+        ctx: the test's rule context.
+        workspace_variable: the launcher's variable naming the workspace directory the paths are
+            made absolute under.
 
     Returns:
         The environment, the export lines of its values that name runfiles, and every variable's
@@ -380,7 +409,7 @@ def _test_environment(ctx):
             if end < 0 or not (expression.startswith("rootpath ") or expression.startswith("location ")):
                 fail("env '{}' of '{}': only `$(rootpath <label>)` and `$(location <label>)` of `data` labels are expanded".format(name, ctx.label))
             path = ctx.expand_location("$(" + expression + ")", ctx.attr.data)
-            words.append('"${WORKSPACE_DIR}"/' + shell.quote(path))
+            words.append('"${' + workspace_variable + '}"/' + shell.quote(path))
             words.append(shell.quote(part[end + 1:]))
         environment[name] = ctx.expand_location(value, ctx.attr.data)
         exports.append("export {}={}".format(name, "".join(words)))
@@ -428,7 +457,21 @@ def _test_impl(ctx, integration):
         direct = ctx.files.deployment_artifacts + canonical.files,
         transitive = [model_parts.model_artifacts, runtime_classpath, conditional_classpath, deploy_classpath],
     )
-    artifact_paths_file = _write_artifact_paths_file(ctx, model_artifacts)
+    maven_artifacts = depset(transitive = [
+        dep[QuarkusBazelTargetGraphInfo].maven_artifacts
+        for dep in ctx.attr.deps
+        if QuarkusBazelTargetGraphInfo in dep
+    ])
+    artifact_replacements = resolve_maven_artifact_replacements(
+        model_artifacts.to_list(),
+        runtime_classpath.to_list(),
+        maven_artifacts.to_list(),
+    )
+    artifact_paths_file = _write_artifact_paths_file(ctx, model_artifacts, artifact_replacements)
+    runtime_model_artifacts = depset([
+        artifact_replacements.get(file.path, file)
+        for file in model_artifacts.to_list()
+    ])
 
     tool_jar = ctx.file.quarkifier_tool
     java_runtime = ctx.attr._java_runtime[java_common.JavaRuntimeInfo]
@@ -492,7 +535,7 @@ def _test_impl(ctx, integration):
         direct_runfiles.append(integration_artifact.artifact)
     runfiles = ctx.runfiles(
         files = direct_runfiles,
-        transitive_files = depset(transitive = [model_artifacts, java_runtime.files]),
+        transitive_files = depset(transitive = [runtime_model_artifacts, java_runtime.files]),
     )
     if coverage_runfiles:
         runfiles = runfiles.merge(coverage_runfiles)
@@ -509,19 +552,19 @@ def _test_impl(ctx, integration):
             fail("quarkus_test rule '{}': the test JVM requires the entry point supplied by quarkus_test".format(ctx.label.name))
         test_jvm_flags = _TEST_JVM_FLAGS + _build_property_system_properties(declared_build_properties) + ctx.attr.jvm_flags
         test_jvm_files = [ctx.file.test_jvm_entry_point, ctx.file._test_runtime_resource_policies, test_classes.directory]
+        checkpoint_tools = [ctx.attr.checkpoint_lz4, ctx.attr.checkpoint_tar, ctx.attr.checkpoint_b3sum]
+        for tool in checkpoint_tools:
+            if tool:
+                runfiles = runfiles.merge(tool[DefaultInfo].default_runfiles)
+                test_jvm_files.append(tool[DefaultInfo].files_to_run.executable)
+        test_jvm_files.append(ctx.file._checkpoint_image_helper)
         checkpoint_path = ""
         if ctx.attr.checkpoint:
             checkpoint_directory = ctx.attr.checkpoint[QuarkusTestCheckpointInfo].directory
             test_jvm_files.append(checkpoint_directory)
             checkpoint_path = checkpoint_directory.short_path
 
-        # zstd compresses the checkpoint's core.img and decompresses it on restore.
-        zstd = ctx.toolchains[_ZSTD_TOOLCHAIN_TYPE]
-        test_jvm_files.append(zstd.zstdinfo.binary)
-        runfiles = runfiles.merge(ctx.runfiles(
-            files = test_jvm_files,
-            transitive_files = zstd.default.files,
-        ))
+        runfiles = runfiles.merge(ctx.runfiles(files = test_jvm_files))
 
         worker_launcher = ctx.actions.declare_file(ctx.label.name + "_worker_test.sh")
         ctx.actions.expand_template(
@@ -531,6 +574,10 @@ def _test_impl(ctx, integration):
             substitutions = {
                 "%{artifact_paths_file}": artifact_paths_file.short_path,
                 "%{checkpoint}": checkpoint_path,
+                "%{checkpoint_image_helper}": ctx.file._checkpoint_image_helper.short_path,
+                "%{checkpoint_lz4}": ctx.executable.checkpoint_lz4.short_path if ctx.executable.checkpoint_lz4 else "",
+                "%{checkpoint_tar}": ctx.executable.checkpoint_tar.short_path if ctx.executable.checkpoint_tar else "",
+                "%{checkpoint_b3sum}": ctx.executable.checkpoint_b3sum.short_path if ctx.executable.checkpoint_b3sum else "",
                 "%{class_path_file}": cp_file.short_path,
                 "%{dev_services_script}": dev_services_script,
                 "%{fail_fast}": "true" if ctx.attr.fail_fast else "false",
@@ -538,7 +585,10 @@ def _test_impl(ctx, integration):
                 "%{java_home}": java_runtime.java_home_runfiles_path,
                 "%{model_file}": model.short_path,
                 "%{reports_helper}": ctx.file._reports_helper.short_path,
-                "%{runfiles_env}": "\n".join(runfiles_env),
+                # The JVM reads its runfiles where the launcher mounts them, the same path in the
+                # test checkpoint action and each test restoring it: the paths in its environment
+                # are under that mount, so the restored JVM's are the checkpointed JVM's.
+                "%{runfiles_env}": "\n".join(_test_environment(ctx, "RUNTIME_WORKSPACE_DIR")[1]),
                 "%{test_jvm_flags}": " ".join([shell.quote(flag) for flag in test_jvm_flags]),
                 "%{resource_policies}": ctx.file._test_runtime_resource_policies.short_path,
                 "%{test_classes_directory}": test_classes.directory.short_path,
@@ -546,7 +596,6 @@ def _test_impl(ctx, integration):
                 "%{test_selection}": shell.quote(",".join(ctx.attr.test_classes)),
                 "%{tool_jar}": tool_jar.short_path,
                 "%{workspace}": ctx.workspace_name,
-                "%{zstd}": zstd.zstdinfo.binary.short_path,
             },
         )
         launcher = worker_launcher
@@ -602,11 +651,27 @@ def _test_attrs(integration = False):
                   "suite's test classes loaded and their applications augmented, and runs this " +
                   "test's classes.",
         ),
+        "checkpoint_lz4": attr.label(
+            executable = True,
+            cfg = "exec",
+            doc = "LZ4 CLI with multithreaded compression support, used with -T0 for checkpoints.",
+        ),
+        "checkpoint_tar": attr.label(
+            executable = True,
+            cfg = "exec",
+            doc = "Tar CLI preserving all Warp image files in the compressed checkpoint archive.",
+        ),
+        "checkpoint_b3sum": attr.label(
+            executable = True,
+            cfg = "exec",
+            doc = "BLAKE3 CLI identifying compressed checkpoints for reuse on executor scratch.",
+        ),
+        "_checkpoint_image_helper": attr.label(default = Label("//quarkus/private:checkpoint_image.sh"), allow_single_file = True),
         "dev_services": attr.label(
             providers = [QuarkusDevServicesInfo],
-            doc = "The `quarkus_dev_services` the test runs beside: before its JVM starts, its " +
-                  "launcher starts the Docker runtime, exports the images' variables and starts " +
-                  "the Compose project, waiting until every service is running.",
+            doc = "The `quarkus_dev_services` the test runs beside. The launcher starts them " +
+                  "before a new JVM, or concurrently with checkpoint restoration. A CRaC " +
+                  "restore hook waits for readiness before application restore callbacks run.",
         ),
         "test_classes_directory": attr.label(
             providers = [QuarkusTestClassesDirectoryInfo],
@@ -741,7 +806,6 @@ quarkus_test = rule(
     test = True,
     provides = [QuarkusContinuousTestInfo],
     attrs = _test_attrs(),
-    toolchains = [_ZSTD_TOOLCHAIN_TYPE],
     doc = """\
 Internal rule — use quarkus_test() macro from @rules_quarkus//quarkus:defs.bzl instead.
 
@@ -771,8 +835,8 @@ def _quarkus_test_checkpoint_impl(ctx):
     environment = dict(test[RunEnvironmentInfo].environment) if RunEnvironmentInfo in test else {}
 
     # The test's launcher, run as the action, runs the suite's warm-up class and checkpoints the
-    # JVM after it, and writes the image's core.img zstd-compressed, its engine file and the JVM's
-    # runtime directory into this directory (test_worker_launcher.sh.tpl).
+    # JVM after it on scratch, compresses the image into this output, and writes the JVM's runtime
+    # directory and checkpointed services' data beside it (test_worker_launcher.sh.tpl).
     environment["QUARKUS_TEST_CHECKPOINT_DIR"] = checkpoint.path
     environment["QUARKUS_TEST_WARM_UP_CLASS"] = ctx.attr.warm_up_test_class
     environment["QUARKUS_TEST_CHECKPOINT_TIMEOUT_SECONDS"] = str(ctx.attr.timeout_seconds)
@@ -798,11 +862,11 @@ Checkpoints a quarkus_test's JVM after it has run the suite's warm-up test class
 
 The action runs `test`'s launcher, which runs the suite's classes in one JUnit Platform execution,
 `warm_up_test_class` first: it starts its application and warms the JVM. Before the next class the
-JVM checkpoints (Warp, -XX:CRaCEngine=warp), and the launcher writes the image's core.img
-zstd-compressed, its engine file and the JVM's runtime directory into the action's output
-directory. Each quarkus_test of the suite but the warm-up class's names this as its `checkpoint`:
-it decompresses core.img from its inputs, puts the runtime directory back at its path and restores
-the JVM, whose execution goes on with its classes, in the running application when they share the
+JVM checkpoints (Warp, -XX:CRaCEngine=warp) on scratch. The launcher compresses the image into the
+action's output directory beside the JVM's runtime directory. Each quarkus_test of the suite but the warm-up
+class's names this as its `checkpoint`: it puts the runtime directory back at its path and
+restores the JVM from an unpacked image on scratch, reusing it by BLAKE3 identity when present.
+Its execution goes on with its classes, in the running application when they share the
 warm-up class's test profile and resources. The action needs root and the kernel's mounts: its
 `exec_properties` must give it a Firecracker VM, as its tests'.""",
     attrs = {

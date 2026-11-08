@@ -1,7 +1,26 @@
 "Unit tests for Quarkus JUnit ConsoleLauncher argument construction."
 
 load("@bazel_skylib//lib:unittest.bzl", "asserts", "unittest")
-load(":quarkus_test_impl.bzl", "build_property_jvm_flags_for_test", "build_test_args_for_test", "integration_version_error_for_test", "quarkus_jacoco_present_for_test")
+load(":quarkus_test_impl.bzl", "build_property_jvm_flags_for_test", "build_test_args_for_test", "integration_version_error_for_test", "quarkus_jacoco_present_for_test", "resolve_maven_artifact_replacements")
+load(":application_model_aspect.bzl", "maven_repository_path")
+
+def _maven_artifact_replacements_test_impl(ctx):
+    env = unittest.begin(ctx)
+    runtime = struct(path = "runtime/processed_driver-bundle-1.63.0.jar")
+    coordinate_path = maven_repository_path("com.microsoft.playwright:driver-bundle:1.63.0")
+    deployment = struct(path = "external/catalog/deployment/jars/" + coordinate_path)
+    conditional = struct(path = "external/catalog/conditional/jars/" + coordinate_path)
+    different_version = struct(path = "external/catalog/deployment/jars/" + maven_repository_path("com.microsoft.playwright:driver-bundle:1.62.0"))
+    different_group = struct(path = "external/catalog/deployment/jars/" + maven_repository_path("other.group:driver-bundle:1.63.0"))
+    classifier = struct(path = "external/catalog/deployment/jars/" + maven_repository_path("com.microsoft.playwright:driver-bundle:jar:tests:1.63.0"))
+    artifacts = [deployment, conditional, different_version, different_group, classifier]
+    records = [(coordinate_path, runtime)]
+    asserts.equals(env, {deployment.path: runtime, conditional.path: runtime}, resolve_maven_artifact_replacements(artifacts, [runtime], records))
+    asserts.equals(env, {}, resolve_maven_artifact_replacements(artifacts, [], records))
+    asserts.equals(env, "com/microsoft/playwright/driver-bundle/1.63.0/driver-bundle-1.63.0-tests.jar", maven_repository_path("com.microsoft.playwright:driver-bundle:jar:tests:1.63.0"))
+    return unittest.end(env)
+
+maven_artifact_replacements_test = unittest.make(_maven_artifact_replacements_test_impl)
 
 def _build_property_jvm_flags_test_impl(ctx):
     env = unittest.begin(ctx)
@@ -100,6 +119,7 @@ quarkus_jacoco_present_test = unittest.make(_quarkus_jacoco_present_test_impl)
 def quarkus_test_impl_test_suite(name = "quarkus_test_impl_tests"):
     unittest.suite(
         name,
+        maven_artifact_replacements_test,
         build_property_jvm_flags_test,
         integration_test_args_test,
         integration_version_test,

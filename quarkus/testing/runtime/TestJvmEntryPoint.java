@@ -18,6 +18,7 @@ import org.junit.platform.engine.CancellationToken;
 import org.junit.platform.engine.TestExecutionResult;
 import org.junit.platform.launcher.Launcher;
 import org.junit.platform.launcher.LauncherDiscoveryRequest;
+import org.junit.platform.launcher.LauncherSession;
 import org.junit.platform.launcher.TestExecutionListener;
 import org.junit.platform.launcher.TestIdentifier;
 import org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder;
@@ -29,8 +30,8 @@ import org.junit.platform.reporting.legacy.xml.LegacyXmlReportGeneratingListener
 
 /**
  * The test JVM's entry point: one JUnit Platform launcher session running a test action's classes,
- * as Maven Surefire runs {@code @QuarkusTest} classes, which writes their JUnit XML reports and
- * exits with their outcome.
+ * as Maven Surefire runs {@code @QuarkusTest} classes, which writes their JUnit XML reports,
+ * closes, and exits with their outcome.
  *
  * <ul>
  *   <li>{@code run <test classes>} runs the classes.
@@ -66,7 +67,18 @@ public final class TestJvmEntryPoint {
   private TestJvmEntryPoint() {}
 
   public static void main(String[] arguments) throws Exception {
-    Launcher launcher = LauncherFactory.openSession().getLauncher();
+    DevServiceRestoreReadiness.registerReadinessHook();
+    int exitStatus;
+    // Closing the session tells its listeners the run finished before the JVM exits.
+    try (LauncherSession session = LauncherFactory.openSession()) {
+      exitStatus = runTestClasses(session.getLauncher(), arguments);
+    }
+    // Quarkus, Vert.x and Testcontainers leave non-daemon threads.
+    System.exit(exitStatus);
+  }
+
+  /** Runs the classes the arguments name and returns the JVM's exit status. */
+  private static int runTestClasses(Launcher launcher, String[] arguments) throws Exception {
     var summary = new SummaryGeneratingListener();
     switch (arguments.length > 0 ? arguments[0] : "") {
       case "run" -> {
@@ -99,22 +111,21 @@ public final class TestJvmEntryPoint {
           LOG.println(
               "ERROR: the test JVM did not checkpoint after its warm-up class " + warmUpClass);
           TestJvmCheckpoint.checkpointFailure().printStackTrace(LOG);
-          System.exit(1);
+          return 1;
         }
         if (!TestJvmCheckpoint.isRestored()) {
           LOG.println(
               "ERROR: the test JVM never checkpointed: the suite has no class to run after its"
                   + " warm-up class "
                   + warmUpClass);
-          System.exit(1);
+          return 1;
         }
       }
       default ->
           throw new IllegalArgumentException(
               "Expected: run <test classes> | checkpoint <warm-up class> <test classes>");
     }
-    // Quarkus, Vert.x and Testcontainers leave non-daemon threads.
-    System.exit(reportSummary(summary.getSummary()));
+    return reportSummary(summary.getSummary());
   }
 
   /**

@@ -1,12 +1,19 @@
 filegroup(
     name = "test_jvm_entry_point_sources",
     srcs = [
+        ":dev_service_restore_readiness_source",
         "RestoredRunListener.java",
         "TestJvmCheckpoint.java",
         "TestJvmEntryPoint.java",
         "WarmUpCheckpointCondition.java",
         "WarmUpClassOrderer.java",
     ],
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "dev_service_restore_readiness_source",
+    srcs = ["DevServiceRestoreReadiness.java"],
     visibility = ["//visibility:public"],
 )
 

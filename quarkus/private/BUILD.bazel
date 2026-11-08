@@ -13,6 +13,7 @@ load(":quarkus_app_impl_test.bzl", "quarkus_app_impl_test_suite")
 load(":quarkus_test_impl_test.bzl", "quarkus_test_impl_test_suite")
 
 exports_files([
+    "checkpoint_image.sh",
     "application_model_aspect.bzl",
     "build_properties.bzl",
     "continuous_tests.bzl",

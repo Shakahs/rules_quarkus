@@ -13,11 +13,13 @@ DEV_SERVICES_COMPOSE_PROFILES=(%{compose_profiles})
 DEV_SERVICES_COMPOSE_PROJECT=%{compose_project}
 DEV_SERVICES_COMPOSE_PROJECT_IMAGES=(%{compose_project_images})
 DEV_SERVICES_DOCKER_RUNTIME=%{docker_runtime}
-# The services whose data a test checkpoint saves and a test restoring it starts from, their data
-# directories in their containers, and the Compose file that bind-mounts the restored copies.
+# The services whose data a test checkpoint writes into its output and a test restoring it starts
+# from, and the Compose files mounting declared prebaked inputs or checkpoint inputs directly.
 CHECKPOINTED_SERVICES=(%{checkpointed_services})
-CHECKPOINTED_SERVICE_DATA_DIRECTORIES=(%{checkpointed_service_data_directories})
 CHECKPOINTED_SERVICE_DATA_COMPOSE_FILE=%{checkpointed_service_data_compose_file}
+PREBAKED_SERVICES=(%{prebaked_services})
+PREBAKED_SERVICE_DIRECTORIES=(%{prebaked_service_directories})
+PREBAKED_SERVICE_DATA_COMPOSE_FILE=%{prebaked_service_data_compose_file}
 
 # UTC with milliseconds, as the Quarkus log and the snapshotter's log time their own lines.
 log_dev_services_phase() {
@@ -69,14 +71,15 @@ start_dev_services_container_runtime() {
 }
 
 # Starts the Docker runtime, exports the image variables and starts the Compose project, returning
-# once every service is running (`up --wait`). The project outlives the test: the machine's next
-# test finds it running, and `compose up` leaves it as it is, or recreates the services whose
-# configuration differs.
+# once every service is running (`up --wait`). The launcher stops the project's containers after
+# the test JVM exits, releasing their workspace bind mounts before the executor recycles the VM.
 #
-# Arguments, for a test restoring a checkpoint: the checkpoint's directory of service data, and the
-# directory its writable copies are made in, which the checkpointed services start from.
+# Arguments, for the test checkpoint action and a test restoring its checkpoint: `checkpoint` and
+# the checkpoint's directory of service data in the action's output, which receives the data
+# after the checkpointed services stop, or `restore` and that directory in the action's inputs.
+# Other starts bind-mount the prebaked inputs. A restoring test also waits for readiness.
 start_dev_services() {
-  local checkpointed_service_data="${1:-}" restored_service_data="${2:-}"
+  local checkpoint_mode="${1:-}" checkpointed_service_data="${2:-}"
   start_dev_services_container_runtime
   export_dev_service_variables
   if [ -z "$DEV_SERVICES_COMPOSE_FILE" ]; then
@@ -87,49 +90,133 @@ start_dev_services() {
   for profile in "${DEV_SERVICES_COMPOSE_PROFILES[@]}"; do
     DEV_SERVICES_COMPOSE_ARGUMENTS+=(--profile "$profile")
   done
-  if [ -n "$checkpointed_service_data" ] && [ "${#CHECKPOINTED_SERVICES[@]}" -gt 0 ]; then
-    restore_checkpointed_service_data "$checkpointed_service_data" "$restored_service_data"
+  if [ "${#CHECKPOINTED_SERVICES[@]}" -gt 0 ]; then
+    mount_checkpointed_service_data "$checkpoint_mode" "$checkpointed_service_data"
   fi
   log_dev_services_phase "Compose project starting: $RULES_QUARKUS_COMPOSE_PROJECT"
   docker compose "${DEV_SERVICES_COMPOSE_ARGUMENTS[@]}" up --detach --wait </dev/null
   log_dev_services_phase "Compose project running: $RULES_QUARKUS_COMPOSE_PROJECT"
+  if [ "$checkpoint_mode" = restore ]; then
+    await_dev_service_readiness_logs
+  fi
 }
 
-# Copies each checkpointed service's data out of the checkpoint, which is read-only in the action's
-# inputs and which the service writes to, and adds the Compose file that bind-mounts the copies.
-# A recycled machine's project may still run these services, from other data: they are removed
-# first, with their anonymous volumes, so `compose up` creates them anew.
-restore_checkpointed_service_data() {
-  local checkpointed_service_data="$1" restored_service_data="$2" service
-  docker compose "${DEV_SERVICES_COMPOSE_ARGUMENTS[@]}" rm --stop --force --volumes "${CHECKPOINTED_SERVICES[@]}" </dev/null
-  rm -rf "$restored_service_data"
-  mkdir -p "$restored_service_data"
-  for service in "${CHECKPOINTED_SERVICES[@]}"; do
-    cp -r "$checkpointed_service_data/$service" "$restored_service_data/$service"
+# Waits for each running service's readiness line: the regular expression its
+# io.quarkus.devservices.compose.wait_for.logs label names, which a whole line of its log matches,
+# as Quarkus waits for it before an application starts. A restored JVM's application is already
+# started and connects at once, and `up --wait` returns as soon as a service without a healthcheck
+# is running. A service whose log ends without the line fails the test.
+await_dev_service_readiness_logs() {
+  local container pattern service log_stream log_stream_pid
+  for container in $(docker compose "${DEV_SERVICES_COMPOSE_ARGUMENTS[@]}" ps --quiet </dev/null); do
+    pattern=$(docker inspect --format '{{index .Config.Labels "io.quarkus.devservices.compose.wait_for.logs"}}' "$container")
+    if [ -z "$pattern" ]; then
+      continue
+    fi
+    service=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.service"}}' "$container")
+    log_dev_services_phase "waiting for $service to log a line matching $pattern"
+    # The follower is the process substitution's own process, so the wait can stop it.
+    exec {log_stream}< <(exec docker logs --follow "$container" 2>&1 </dev/null)
+    log_stream_pid=$!
+    grep --quiet --max-count=1 --extended-regexp --line-regexp "$pattern" <&"$log_stream"
+    kill "$log_stream_pid" 2>/dev/null || true
+    exec {log_stream}<&-
+    log_dev_services_phase "$service ready"
   done
-  chmod -R u+w "$restored_service_data"
-  export RULES_QUARKUS_CHECKPOINTED_SERVICE_DATA_DIR="$restored_service_data"
-  DEV_SERVICES_COMPOSE_ARGUMENTS+=(--file "$RUNFILES_DIR/$CHECKPOINTED_SERVICE_DATA_COMPOSE_FILE")
-  log_dev_services_phase "checkpointed service data restored: ${CHECKPOINTED_SERVICES[*]}, $(du -sh "$restored_service_data" | cut -f1)"
 }
 
-# Stops each checkpointed service, which writes out its data, and copies its data directory into
-# the directory named: the test checkpoint's output, once its JVM has checkpointed. A stopped
-# container's files, its volumes' among them, are still there to copy.
-save_checkpointed_service_data() {
-  local output="$1" index service
+# Mounts each service's declared prebaked directory, or a restoring test's checkpoint directory,
+# directly from Bazel inputs. A Firecracker action's inputs are its own disk image, so writes
+# do not reach the cache. A recycled machine's services are removed first, with their volumes, so
+# `compose up` creates them anew. Their data is an earlier action's and is discarded, so they are
+# stopped at once rather than given the default ten seconds to shut down.
+mount_checkpointed_service_data() {
+  local checkpoint_mode="$1" checkpointed_service_data="$2" index directory
+  docker compose "${DEV_SERVICES_COMPOSE_ARGUMENTS[@]}" stop --timeout 0 "${CHECKPOINTED_SERVICES[@]}" </dev/null
+  docker compose "${DEV_SERVICES_COMPOSE_ARGUMENTS[@]}" rm --force --volumes "${CHECKPOINTED_SERVICES[@]}" </dev/null
+  if [ "$checkpoint_mode" = restore ]; then
+    RULES_QUARKUS_CHECKPOINTED_SERVICE_DATA_DIR=$(realpath -e "$checkpointed_service_data")
+    export RULES_QUARKUS_CHECKPOINTED_SERVICE_DATA_DIR
+    DEV_SERVICES_COMPOSE_ARGUMENTS+=(--file "$RUNFILES_DIR/$CHECKPOINTED_SERVICE_DATA_COMPOSE_FILE")
+    log_dev_services_phase "checkpointed service data bind-mounted from $RULES_QUARKUS_CHECKPOINTED_SERVICE_DATA_DIR: ${CHECKPOINTED_SERVICES[*]}"
+  else
+    for index in "${!PREBAKED_SERVICES[@]}"; do
+      directory=$(realpath -e "$RUNFILES_DIR/${PREBAKED_SERVICE_DIRECTORIES[$index]}")
+      export "RULES_QUARKUS_PREBAKED_SERVICE_DATA_$index=$directory"
+      log_dev_services_phase "${PREBAKED_SERVICES[$index]} prebaked data bind-mounted from $directory"
+    done
+    DEV_SERVICES_COMPOSE_ARGUMENTS+=(--file "$RUNFILES_DIR/$PREBAKED_SERVICE_DATA_COMPOSE_FILE")
+  fi
+}
+
+# Shared clean database shutdown for checkpoint capture and test teardown. Build the Compose
+# arguments here: restoring tests start Compose in a background shell, whose variables do not
+# propagate back to the launcher. Stopping existing containers only needs the base project file.
+stop_checkpointed_service_containers() {
+  local service container containers shutdown_started shutdown_state stop_status=0
+  local compose_arguments=(--project-name "$RULES_QUARKUS_COMPOSE_PROJECT" --file "$RUNFILES_DIR/$DEV_SERVICES_COMPOSE_FILE" --profile '*')
   if [ "${#CHECKPOINTED_SERVICES[@]}" -eq 0 ]; then
     return 0
   fi
-  docker compose "${DEV_SERVICES_COMPOSE_ARGUMENTS[@]}" stop --timeout 120 "${CHECKPOINTED_SERVICES[@]}" </dev/null
-  mkdir -p "$output"
-  for index in "${!CHECKPOINTED_SERVICES[@]}"; do
-    service="${CHECKPOINTED_SERVICES[$index]}"
-    docker compose "${DEV_SERVICES_COMPOSE_ARGUMENTS[@]}" cp "$service:${CHECKPOINTED_SERVICE_DATA_DIRECTORIES[$index]}" "$output/$service" </dev/null
+  shutdown_started=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
+  log_dev_services_phase "checkpoint service shutdown requested: ${CHECKPOINTED_SERVICES[*]}, timeout=120s"
+  docker compose "${compose_arguments[@]}" stop --timeout 120 "${CHECKPOINTED_SERVICES[@]}" </dev/null || stop_status=$?
+  for service in "${CHECKPOINTED_SERVICES[@]}"; do
+    containers=$(docker compose "${compose_arguments[@]}" ps --all --quiet "$service" </dev/null)
+    if [ -z "$containers" ]; then
+      echo "ERROR: No container found for checkpoint service $service; shutdown cannot be verified." >&2
+      return 1
+    fi
+    for container in $containers; do
+      shutdown_state=$(docker inspect --format 'container={{.Id}} status={{.State.Status}} exit_code={{.State.ExitCode}} oom_killed={{.State.OOMKilled}} error={{json .State.Error}} stop_signal={{or (index .Config "StopSignal") "SIGTERM"}} started_at={{.State.StartedAt}} finished_at={{.State.FinishedAt}}' "$container")
+      log_dev_services_phase "checkpoint service shutdown state: service=$service, $shutdown_state"
+      log_dev_services_phase "checkpoint service shutdown logs: service=$service, since=$shutdown_started"
+      docker logs --timestamps --since "$shutdown_started" "$container" </dev/null
+      if [ "$(docker inspect --format '{{and (eq .State.Status "exited") (eq (printf "%v" .State.ExitCode) "0") (not .State.OOMKilled) (eq .State.Error "")}}' "$container")" != true ]; then
+        echo "ERROR: Checkpoint service $service did not shut down cleanly; its database files must not be saved." >&2
+        return 1
+      fi
+    done
+  done
+  log_dev_services_phase "checkpoint service shutdown finished: compose_exit_code=$stop_status"
+  if [ "$stop_status" -ne 0 ]; then
+    return "$stop_status"
+  fi
+}
+
+# Stops each checkpointed service once its JVM has checkpointed, then saves its modified input
+# directory as a declared checkpoint output. This is checkpoint capture, not startup staging.
+stop_checkpointed_services() {
+  local output="$1" index service
+  stop_checkpointed_service_containers
+  if [ "${#CHECKPOINTED_SERVICES[@]}" -eq 0 ]; then
+    return 0
+  fi
+  for index in "${!PREBAKED_SERVICES[@]}"; do
+    service="${PREBAKED_SERVICES[$index]}"
+    mkdir -p "$output/$service"
+    cp -a "$RUNFILES_DIR/${PREBAKED_SERVICE_DIRECTORIES[$index]}/." "$output/$service/"
     # A link to a path in the container, such as the link the MySQL image's entrypoint makes on
     # every start from its data directory to its socket, dangles here, and Bazel rejects an output
     # directory holding one.
     find "$output/$service" -xtype l -print -delete
   done
-  log_dev_services_phase "checkpointed service data saved: ${CHECKPOINTED_SERVICES[*]}, $(du -sh "$output" | cut -f1)"
+  log_dev_services_phase "checkpointed service data written: ${CHECKPOINTED_SERVICES[*]}, $(du -sh "$output" | cut -f1)"
+}
+
+# The JVM has exited before this runs. Stop the containers, retaining Docker and its image cache
+# on scratch. A running container's bind mount keeps BuildBuddy's workspace device busy even
+# after the launcher's own mounts are released, which prevents runner recycling.
+stop_dev_services() {
+  if [ -z "$DEV_SERVICES_COMPOSE_FILE" ]; then
+    return 0
+  fi
+  local stop_status=0
+  log_dev_services_phase "test container shutdown requested: $RULES_QUARKUS_COMPOSE_PROJECT"
+  stop_checkpointed_service_containers || stop_status=$?
+  docker compose --project-name "$RULES_QUARKUS_COMPOSE_PROJECT" \
+    --file "$RUNFILES_DIR/$DEV_SERVICES_COMPOSE_FILE" --profile '*' \
+    stop --timeout 120 </dev/null || stop_status=$?
+  log_dev_services_phase "test container shutdown finished: exit_code=$stop_status"
+  return "$stop_status"
 }
