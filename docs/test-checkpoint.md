@@ -197,9 +197,11 @@ A `quarkus_test` with `checkpoint` set:
    written there reaches the cache. The restored application therefore finds the data it left in
    the checkpoint action. `compose up --wait` returns once a service without a healthcheck runs,
    and the restored application would connect at once, where a starting one waits. The launcher
-   starts Docker and Compose concurrently with JVM restoration and waits for each service's
+   starts Docker and Compose before checkpoint hashing/decompression, concurrently with image
+   preparation and then JVM restoration, and waits for each service's
    `io.quarkus.devservices.compose.wait_for.logs` line, which a whole line of its log matches,
-   as Quarkus does. Only then does it signal the restoring JVM through a named pipe;
+   as Quarkus does. The matching line is retained with its database timestamp. Only then does it
+   signal the restoring JVM through a named pipe and log that the signal was written;
 2. bind-mounts `runtime/` in its inputs at `/tmp/rules-quarkus/runtime`, where Warp reopens the
    files the JVM had open or mapped, and where the restored JVM goes on writing. As with the
    services' data, nothing written there reaches the cache;
@@ -219,7 +221,8 @@ starting Quarkus or its test resources. CRaC invokes `afterRestore` in registrat
 hook waits for the launcher's readiness signal before Quarkus's HTTP server and subsequent
 application restore callbacks resume. It logs when the wait starts and its elapsed milliseconds
 when readiness arrives. This measures the remaining readiness delay after the JVM has restored,
-while Docker startup, image pulls and database startup have run concurrently with restoration.
+while Docker startup, image pulls and database startup have run concurrently with image
+preparation and restoration.
 The pipe is created afresh in each test action; no pipe descriptor is checkpointed or inherited
 by the restoring JVM. The launcher retains the pipe until JVM exit, so an early readiness signal
 is kept for a JVM still restoring. A service startup failure terminates the waiting JVM.

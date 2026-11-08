@@ -118,7 +118,9 @@ await_dev_service_readiness_logs() {
     # The follower is the process substitution's own process, so the wait can stop it.
     exec {log_stream}< <(exec docker logs --follow "$container" 2>&1 </dev/null)
     log_stream_pid=$!
-    grep --quiet --max-count=1 --extended-regexp --line-regexp "$pattern" <&"$log_stream"
+    # Retain the matching line, including the database's own timestamp, so startup time can be
+    # distinguished from delivery of the readiness signal without delaying the wait.
+    grep --max-count=1 --extended-regexp --line-regexp "$pattern" <&"$log_stream"
     kill "$log_stream_pid" 2>/dev/null || true
     exec {log_stream}<&-
     log_dev_services_phase "$service ready"

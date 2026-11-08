@@ -280,7 +280,6 @@ case "$LAUNCH_MODE" in
     exit 0
     ;;
   restore)
-    restore_checkpoint_image "$CHECKPOINT_INPUT" "$CHECKPOINT_CACHE_DIR"
     export QUARKUS_TEST_SELECTION=%{test_selection}
     if [ -n "$DEV_SERVICES_SCRIPT" ]; then
       export QUARKUS_TEST_DEV_SERVICES_READY_PIPE="$TEST_JVM_TMPDIR/dev-services-ready"
@@ -288,19 +287,21 @@ case "$LAUNCH_MODE" in
       # Keep the pipe open until JVM exit: readiness can arrive before its restore hook reads.
       # The JVM does not inherit this descriptor; its hook opens the pipe after restore.
       exec {dev_services_ready_fd}<>"$QUARKUS_TEST_DEV_SERVICES_READY_PIPE"
-    fi
-    launch_test_jvm -XX:CRaCRestoreFrom="$CHECKPOINT_IMAGE_DIR"
-    log_launcher_phase "test JVM pid=$test_jvm_pid restoring the suite's started application"
-    if [ -n "$DEV_SERVICES_SCRIPT" ]; then
       (
-        # Failure must terminate the JVM waiting for readiness, rather than resume its services.
-        trap 'status=$?; if [ "$status" -ne 0 ]; then log_launcher_phase "Dev Services startup failed with $status"; kill -TERM "$test_jvm_pid" 2>/dev/null || true; fi' EXIT
+        # Startup overlaps hashing/decompression as well as JVM restore. Terminate the launcher
+        # on failure: its exit trap stops a JVM if launched and cleans up the containers.
+        trap 'status=$?; if [ "$status" -ne 0 ]; then log_launcher_phase "Dev Services startup failed with $status"; kill -TERM $$ 2>/dev/null || true; fi' EXIT
         start_dev_services restore "$CHECKPOINT_INPUT/services"
         log_launcher_phase "Dev Services ready; signalling the application restore hook"
         printf 1 >&"$dev_services_ready_fd"
+        log_launcher_phase "Dev Services readiness signal written"
       ) &
       dev_services_pid=$!
     fi
+    log_launcher_phase "preparing checkpoint image while Dev Services start"
+    restore_checkpoint_image "$CHECKPOINT_INPUT" "$CHECKPOINT_CACHE_DIR"
+    launch_test_jvm -XX:CRaCRestoreFrom="$CHECKPOINT_IMAGE_DIR"
+    log_launcher_phase "test JVM pid=$test_jvm_pid restoring the suite's started application"
     ;;
   start)
     prepare_test_jvm
