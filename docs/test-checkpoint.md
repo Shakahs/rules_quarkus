@@ -6,9 +6,10 @@ action's time, and that cost is the same for every test of one suite: the JVM it
 augmenting an application for each test profile and test resource, starting the application, and
 warming the JVM's code. A `quarkus_test_checkpoint` pays it once. A Bazel action runs the suite's
 warm-up class, then checkpoints the JVM with the JDK's Warp engine (CRaC, `-XX:CRaCEngine=warp`)
-while the warm-up class's application is still running. The output is one zstd-compressed file.
-Each test that names the checkpoint reads that file from its inputs, restores the JVM, and runs its
-own class in the running application.
+while the warm-up class's application is still running. The output is a directory holding the
+image's `core.img` zstd-compressed, its `engine` file and the JVM's runtime directory as is. Each
+test that names the checkpoint decompresses `core.img` from its inputs, puts the runtime directory
+back at its path, restores the JVM, and runs its own class in the running application.
 
 ## Declaring it
 
@@ -34,15 +35,16 @@ quarkus_test_classes(
 )
 ```
 
-`tools/quarkus/defs.bzl`'s `quarkus_test_classes` declares `<suite>_checkpoint_application`. That
-is a manual `quarkus_test` over every class of the suite (or `<suite>_checkpoint_test`, its
-runner, when the suite has one), and it is the checkpoint's `test`. The macro passes `checkpoint`
+`tools/quarkus/defs.bzl`'s `quarkus_test_classes` declares `<suite>_checkpoint_test`. That is a
+manual `quarkus_test` over every class of the suite, and it is the checkpoint's `test`. The macro passes `checkpoint`
 to every class's `quarkus_test` except the warm-up class's, which starts its own JVM. Each class's
 test therefore depends on the checkpoint action through the attribute the package names.
 
 The checkpoint is a build action, so it takes the test VM's `exec_properties` without their
-`test.` prefix (`checkpoint_exec_properties`). `web/jvm` gives it 16 vCPUs and 16 GB of memory,
-and its JVM `-Xmx14g` (`checkpoint_jvm_flags`, after the suite's `jvm_flags`; every restoring test
+`test.` prefix (`checkpoint_exec_properties`). `web/jvm` gives it 16 vCPUs and 32 GB of memory,
+and its JVM `-Xmx30g -XX:CRaCMaxHeapSizeBeforeCheckpoint=8g`. The JVM uses 8 GB until the checkpoint.
+A restored JVM's limit is the larger of 8 GB and its machine's ergonomic heap size, up to 30 GB
+(G1's `after_restore` in the CRaC JDK) (`checkpoint_jvm_flags`, after the suite's `jvm_flags`; every restoring test
 restores that heap): it augments every
 application of the suite, starts the warm-up class's application, writes the image and compresses
 it, once for every class of the suite.
@@ -71,17 +73,18 @@ class a test action will select, so its execution holds every class of the suite
 ## The checkpoint action
 
 `quarkus_test_checkpoint(test = ...)` runs the named test's launcher as a build action. It sets
-`QUARKUS_TEST_CHECKPOINT_FILE` (its output, `<name>.tar.zst`), `QUARKUS_TEST_WARM_UP_CLASS` and
+`QUARKUS_TEST_CHECKPOINT_DIR` (its output directory, `<name>.checkpoint`), `QUARKUS_TEST_WARM_UP_CLASS` and
 `QUARKUS_TEST_CHECKPOINT_TIMEOUT_SECONDS`, and uses `use_default_shell_env` so the launcher finds
 the container CLI the Dev Services need. The launcher:
 
-1. writes the test JVM's application model and arguments (the Quarkifier's `test-runtime` step,
+1. starts the test's `dev_services` (below);
+2. writes the test JVM's application model and arguments (the Quarkifier's `test-runtime` step,
    below);
-2. starts `TestJvmEntryPoint checkpoint <warm-up class> <the suite's classes>` with the test's JVM
+3. starts `TestJvmEntryPoint checkpoint <warm-up class> <the suite's classes>` with the test's JVM
    flags, `-XX:CRaCEngine=warp -XX:CRaCCheckpointTo=/tmp/rules-quarkus/checkpoint
    -XX:CPUFeatures=generic`, the resource policies, and
    `-Djunit.quarkus.orderer.secondary-orderer=...WarmUpClassOrderer`;
-3. inside one JUnit execution:
+4. inside one JUnit execution:
    - `WarmUpClassOrderer` orders the warm-up class first. quarkus-junit's
      `QuarkusTestProfileAwareClassOrderer` cannot be replaced, but it applies its secondary orderer
      before it groups classes by application.
@@ -91,12 +94,16 @@ the container CLI the Dev Services need. The launcher:
    - When the next class is evaluated, the condition calls `org.crac.Core.checkpointRestore()`.
      Quarkus's CRaC support (`-Dquarkus.package.jar.crac.enabled=true`) stops the Vert.x HTTP
      server before the checkpoint and starts it again after the restore.
-   - Warp writes the image and stops the JVM.
-4. writes the image and the runtime directory as one tar, zstd level 3, with one compression thread
-   per online CPU, segmented into independent zstd frames of 8 MB of the tar each (bsdtar from
-   `tar.bzl`'s target toolchain,
-   `--options zstd:compression-level=3,zstd:threads=0,zstd:max-frame-in=8M`). That tar is the
-   action's output.
+   - Warp writes the image (`core.img`, `engine`) and stops the JVM.
+5. writes into the action's output directory:
+   - `core.img` as `core.img.zst` (zstd level 3, a compression thread per online CPU, from
+     bazel_lib's zstd toolchain), and `engine` as is. The image is written on the VM's scratch disk
+     first: a Firecracker action's workspace disk, where Bazel outputs go, holds its inputs and
+     about 2 GB besides, less than the image;
+   - `runtime/`, the runtime directory as is. It holds the files Quarkus and its libraries wrote
+     before the checkpoint, which the restored JVM still has open or mapped: brotli4j's native
+     library, which it copies out of its jar into the JVM's temporary directory and loads from
+     there, Quarkus's log file, Narayana's object store and the extracted webjars.
 
 Generic CPU features let a test action on another executor's CPU restore the image.
 
@@ -151,7 +158,10 @@ connections after the restore.
 
 A `quarkus_test` with `checkpoint` set:
 
-1. reads the archive from its inputs into `/tmp/rules-quarkus`;
+1. decompresses `core.img.zst` from its inputs into `/tmp/rules-quarkus/checkpoint/core.img` and
+   links `engine` there: Warp memory-maps `core.img` on restore, so it is a regular file. It copies
+   `runtime/` to `/tmp/rules-quarkus/runtime`, where Warp reopens the files the JVM had open or
+   mapped, and where the restored JVM goes on writing;
 2. exports its class selection (`QUARKUS_TEST_SELECTION`), reports directory
    (`QUARKUS_TEST_REPORTS_DIR`), `QUARKUS_TEST_FAIL_FAST` and `QUARKUS_TEST_FAIL_IF_NO_TESTS`;
 3. starts the JDK with `-XX:CRaCRestoreFrom=/tmp/rules-quarkus/checkpoint`. The JDK updates
@@ -176,6 +186,22 @@ A `quarkus_test` without a checkpoint starts the same JVM directly (`TestJvmEntr
 
 ## Dev Services
 
+A `quarkus_test`'s `dev_services` names a `quarkus_dev_services`: the container images its
+services start, each by the variable the Compose file and the application's configuration read,
+and the Compose project they run in. The rule writes one script (`dev_services.sh.tpl`), which
+every launcher sources:
+
+- The test launchers call `start_dev_services` before the JVM starts. On a machine that already
+  runs a Docker daemon without the SOCI snapshotter, a developer's, it uses that daemon. Otherwise
+  it starts the guest's SOCI Docker runtime. It then exports each image variable as
+  `<image_repository>@<digest>` and the project's name as `RULES_QUARKUS_COMPOSE_PROJECT` (the
+  prefix, then 16 hex digits of each of the project's images' digests). Last, it runs
+  `docker compose --project-name ... --profile ... up --detach --wait`, so every service is running
+  before the JVM starts.
+- `quarkus_app`'s dev launcher calls `export_dev_service_variables`, which exports the same
+  variables. Dev mode's own Dev Services start their containers, and its continuous tests find the
+  tests' project by its name.
+
 Quarkus discovers and starts a Compose project's services while it augments, and the running
 application keeps the addresses it found. Those addresses must be the same in every VM restoring
 the checkpoint, so the Compose services' host ports are pinned. Dev mode and the tests therefore
@@ -190,10 +216,8 @@ everything at the same paths in the checkpoint action and in every restoring act
 
 | Path | Holds |
 | --- | --- |
-| `/tmp/rules-quarkus` | a ramfs holding everything below |
 | `/tmp/rules-quarkus/runfiles` | the action's runfiles, bind-mounted |
 | `/tmp/rules-quarkus/runtime` | the application model, the JVM's argument file, its temporary directory, and its working directory, `project` |
-| `/tmp/rules-quarkus/checkpoint` | the JDK's checkpoint image |
 | `/tmp/rules-quarkus/reports` | the JVM's JUnit XML reports |
 | `/tmp/rules-quarkus/tmp` | the JVM's `TEST_TMPDIR` |
 | `/tmp/rules-quarkus/outputs` | the JVM's `TEST_UNDECLARED_OUTPUTS_DIR` |

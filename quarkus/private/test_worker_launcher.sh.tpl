@@ -7,12 +7,12 @@ WORKSPACE_DIR="${RUNFILES_DIR}/%{workspace}"
 %{runfiles_env}
 JAVA="${WORKSPACE_DIR}/%{java_home}/bin/java"
 TOOL_JAR="${WORKSPACE_DIR}/%{tool_jar}"
-BSDTAR="${WORKSPACE_DIR}/%{bsdtar}"
+ZSTD="${WORKSPACE_DIR}/%{zstd}"
 TEST_JVM_MAIN=com.clementguillot.quarkifier.testing.runtime.TestJvmEntryPoint
 
 # The test JVM reads everything at fixed paths, the same in the test checkpoint action and in each
 # test action restoring its checkpoint: the JDK's checkpoint engine reopens the files the JVM held
-# at the paths it opened them by. Everything lives in RAM, on a ramfs.
+# at the paths it opened them by.
 TEST_JVM_ROOT=/tmp/rules-quarkus
 # The action's runfiles, bind-mounted.
 RUNTIME_RUNFILES_DIR="$TEST_JVM_ROOT/runfiles"
@@ -23,7 +23,8 @@ RUNTIME_JAVA="$RUNTIME_WORKSPACE_DIR/%{java_home}/bin/java"
 # the checkpoint holds them.
 RUNTIME_DIR="$TEST_JVM_ROOT/runtime"
 RUNTIME_TMPDIR="$RUNTIME_DIR/tmp"
-# The JDK's checkpoint image.
+# The JDK's checkpoint image, as Warp writes it and reads it: core.img, which it memory-maps on
+# restore, and engine.
 CHECKPOINT_IMAGE_DIR="$TEST_JVM_ROOT/checkpoint"
 TEST_JVM_TMPDIR="$TEST_JVM_ROOT/tmp"
 TEST_JVM_OUTPUTS_DIR="$TEST_JVM_ROOT/outputs"
@@ -32,12 +33,13 @@ TEST_JVM_LOG="$TEST_JVM_ROOT/test-jvm.log"
 # the restoring action's reports there.
 REPORTS_DIR="$TEST_JVM_ROOT/reports"
 
-# The checkpoint action names its output file; a test with a checkpoint restores it from its
+# The checkpoint action names its output directory, which receives core.img zstd-compressed, engine
+# and the runtime directory as is; a test with a checkpoint reads them from that directory in its
 # inputs; any other test starts its JVM.
 CHECKPOINT="%{checkpoint}"
-if [ -n "${QUARKUS_TEST_CHECKPOINT_FILE:-}" ]; then
+if [ -n "${QUARKUS_TEST_CHECKPOINT_DIR:-}" ]; then
   LAUNCH_MODE=checkpoint
-  CHECKPOINT_OUTPUT=$(realpath -m "$QUARKUS_TEST_CHECKPOINT_FILE")
+  CHECKPOINT_OUTPUT=$(realpath -m "$QUARKUS_TEST_CHECKPOINT_DIR")
   TEST_TMPDIR="${TEST_TMPDIR:-$TEST_JVM_ROOT/action-tmp}"
 elif [ -n "$CHECKPOINT" ]; then
   LAUNCH_MODE=restore
@@ -55,11 +57,16 @@ log_launcher_phase() {
   echo "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ) Quarkus test launcher: $*"
 }
 
-mkdir -p "$TEST_JVM_ROOT"
-if ! awk -v root="$TEST_JVM_ROOT" '$2 == root && $3 == "ramfs" {found = 1} END {exit !found}' /proc/mounts; then
-  mount -t ramfs ramfs "$TEST_JVM_ROOT"
+mkdir -p "$TEST_JVM_ROOT" "$TEST_TMPDIR"
+
+# The container services the test runs beside (quarkus_dev_services): the Docker runtime, the
+# images' variables and the Compose project, every service running before the JVM starts. A
+# restored JVM connects to them at once; an augmenting one discovers only those already running.
+DEV_SERVICES_SCRIPT="%{dev_services_script}"
+if [ -n "$DEV_SERVICES_SCRIPT" ]; then
+  source "$RUNFILES_DIR/$DEV_SERVICES_SCRIPT"
+  start_dev_services
 fi
-mkdir -p "$TEST_TMPDIR"
 # A recycled VM still holds the previous action's runfiles mount.
 if mountpoint -q "$RUNTIME_RUNFILES_DIR"; then
   umount --lazy "$RUNTIME_RUNFILES_DIR"
@@ -179,17 +186,23 @@ case "$LAUNCH_MODE" in
       echo "ERROR: the test JVM exited with $test_jvm_status without checkpointing" >&2
       exit 1
     fi
-    # The checkpoint is one file, the action's output: the image and the runtime directory, zstd
-    # level 3 on a compression thread per online CPU (libarchive's zstd:threads=0), segmented into
-    # independent zstd frames of 8 MB of the tar each (zstd:max-frame-in).
-    "$BSDTAR" --zstd --options zstd:compression-level=3,zstd:threads=0,zstd:max-frame-in=8M \
-      -cf "$CHECKPOINT_OUTPUT" -C "$TEST_JVM_ROOT" checkpoint runtime
-    log_launcher_phase "test JVM checkpointed: $(du -sh "$CHECKPOINT_IMAGE_DIR" | cut -f1) image, $(du -sh "$RUNTIME_DIR" | cut -f1) runtime directory, $(du -sh "$CHECKPOINT_OUTPUT" | cut -f1) compressed"
+    # core.img, zstd level 3 on a compression thread per online CPU, engine as is, and the runtime
+    # directory as is: the JVM's application model and working directory, and the files Quarkus
+    # and its libraries wrote into its temporary directory, such as native libraries copied out of
+    # their jars, which the restored JVM still has open or mapped at their paths.
+    "$ZSTD" -3 -T0 -q "$CHECKPOINT_IMAGE_DIR/core.img" -o "$CHECKPOINT_OUTPUT/core.img.zst"
+    cp "$CHECKPOINT_IMAGE_DIR/engine" "$CHECKPOINT_OUTPUT/engine"
+    cp -a "$RUNTIME_DIR" "$CHECKPOINT_OUTPUT/runtime"
+    log_launcher_phase "test JVM checkpointed: $(du -sh "$CHECKPOINT_IMAGE_DIR/core.img" | cut -f1) core.img, $(du -sh "$CHECKPOINT_OUTPUT/core.img.zst" | cut -f1) compressed, $(du -sh "$CHECKPOINT_OUTPUT/runtime" | cut -f1) runtime directory"
     exit 0
     ;;
   restore)
-    log_launcher_phase "reading the checkpoint"
-    "$BSDTAR" --zstd -xf "$CHECKPOINT_INPUT" -C "$TEST_JVM_ROOT"
+    log_launcher_phase "decompressing the checkpoint's core.img"
+    mkdir -p "$CHECKPOINT_IMAGE_DIR"
+    "$ZSTD" -d -q "$CHECKPOINT_INPUT/core.img.zst" -o "$CHECKPOINT_IMAGE_DIR/core.img"
+    ln -s "$CHECKPOINT_INPUT/engine" "$CHECKPOINT_IMAGE_DIR/engine"
+    # The runtime directory, back at the path the restored JVM has its files open or mapped at.
+    cp -a "$CHECKPOINT_INPUT/runtime" "$RUNTIME_DIR"
     export QUARKUS_TEST_SELECTION=%{test_selection}
     launch_test_jvm -XX:CRaCRestoreFrom="$CHECKPOINT_IMAGE_DIR"
     log_launcher_phase "test JVM pid=$test_jvm_pid restoring the suite's started application"

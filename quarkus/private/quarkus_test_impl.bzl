@@ -22,6 +22,7 @@ load("//quarkus/private:application_model_aspect.bzl", "QuarkusBazelTargetGraphI
 load("//quarkus/private:build_properties.bzl", "validate_build_property_keys")
 load("//quarkus/private:classpath_utils.bzl", "collect_deployment_classpath", "collect_extension_runtime_jars", "collect_local_app_jars", "collect_runtime_classpath", "quarkus_extension_deployment_classpath_aspect", "write_runfiles_paths_file")
 load("//quarkus/private:coverage_transition.bzl", "disable_coverage_transition", "single_transitioned_target")
+load("//quarkus/private:quarkus_dev_services.bzl", "QuarkusDevServicesInfo")
 load("//quarkus/private:model_assembly.bzl", "application_model_parts", "assemble_model_from_parts")
 load("//quarkus/private:versions.bzl", "DEFAULT_NATIVE_BUILDER_IMAGE")
 
@@ -119,9 +120,10 @@ _TEST_JVM_FLAGS = [
 QuarkusTestCheckpointInfo = provider(
     doc = "A test checkpoint: a test JVM that has run a suite's warm-up class, its application started.",
     fields = {
-        "archive": "The checkpoint, one zstd-compressed tar: `checkpoint/`, the JDK's checkpoint " +
-                   "image, and `runtime/`, the JVM's runtime directory, holding its application " +
-                   "model, its class path and the files Quarkus wrote before the checkpoint.",
+        "directory": "The checkpoint: a directory holding Warp's core.img zstd-compressed, " +
+                     "core.img.zst, its engine file as is, and runtime/, the JVM's runtime " +
+                     "directory as is: its application model, its working directory and the files " +
+                     "Quarkus wrote before the checkpoint.",
     },
 )
 
@@ -133,8 +135,8 @@ QuarkusTestClassesDirectoryInfo = provider(
     },
 )
 
-_TAR_TOOLCHAIN_TYPE = "@tar.bzl//tar/toolchain:target_type"
 _COPY_TO_DIRECTORY_TOOLCHAIN_TYPE = "@bazel_lib//lib:copy_to_directory_toolchain_type"
+_ZSTD_TOOLCHAIN_TYPE = "@bazel_lib//lib:zstd_toolchain_type"
 
 def _single_class_directory(rule_name, dep):
     """The one canonical class directory the model describes `dep` by."""
@@ -450,6 +452,8 @@ def _test_impl(ctx, integration):
 
     integration_artifact = _integration_artifact(ctx) if integration else None
     environment, runfiles_env, environment_exports = _test_environment(ctx)
+    dev_services = ctx.attr.dev_services[QuarkusDevServicesInfo] if ctx.attr.dev_services else None
+    dev_services_script = dev_services.script_runfiles_path if dev_services else ""
     launcher = ctx.actions.declare_file(ctx.label.name + "_test.sh")
     ctx.actions.expand_template(
         template = ctx.file._launcher_template,
@@ -464,6 +468,7 @@ def _test_impl(ctx, integration):
             "%{coverage_enabled}": "true" if coverage_enabled else "false",
             "%{coverage_jars_file}": coverage_jars_file.short_path if coverage_jars_file else "",
             "%{coverage_reporter}": coverage_reporter_path,
+            "%{dev_services_script}": dev_services_script,
             "%{direct_jars_file}": direct_jars_file.short_path,
             "%{java_home}": java_runtime.java_home_runfiles_path,
             "%{jvm_flags}": " ".join([shell.quote(f) for f in ctx.attr.jvm_flags]),
@@ -491,6 +496,8 @@ def _test_impl(ctx, integration):
     )
     if coverage_runfiles:
         runfiles = runfiles.merge(coverage_runfiles)
+    if dev_services:
+        runfiles = runfiles.merge(dev_services.runfiles)
     data_runfiles = ctx.runfiles().merge_all([
         ctx.runfiles(transitive_files = data[DefaultInfo].files).merge(data[DefaultInfo].default_runfiles)
         for data in ctx.attr.data
@@ -504,16 +511,16 @@ def _test_impl(ctx, integration):
         test_jvm_files = [ctx.file.test_jvm_entry_point, ctx.file._test_runtime_resource_policies, test_classes.directory]
         checkpoint_path = ""
         if ctx.attr.checkpoint:
-            checkpoint_archive = ctx.attr.checkpoint[QuarkusTestCheckpointInfo].archive
-            test_jvm_files.append(checkpoint_archive)
-            checkpoint_path = checkpoint_archive.short_path
+            checkpoint_directory = ctx.attr.checkpoint[QuarkusTestCheckpointInfo].directory
+            test_jvm_files.append(checkpoint_directory)
+            checkpoint_path = checkpoint_directory.short_path
 
-        # bsdtar writes the checkpoint archive and reads it back, zstd-compressed.
-        tar = ctx.toolchains[_TAR_TOOLCHAIN_TYPE]
-        test_jvm_files.append(tar.tarinfo.binary)
+        # zstd compresses the checkpoint's core.img and decompresses it on restore.
+        zstd = ctx.toolchains[_ZSTD_TOOLCHAIN_TYPE]
+        test_jvm_files.append(zstd.zstdinfo.binary)
         runfiles = runfiles.merge(ctx.runfiles(
             files = test_jvm_files,
-            transitive_files = tar.default.files,
+            transitive_files = zstd.default.files,
         ))
 
         worker_launcher = ctx.actions.declare_file(ctx.label.name + "_worker_test.sh")
@@ -523,9 +530,9 @@ def _test_impl(ctx, integration):
             is_executable = True,
             substitutions = {
                 "%{artifact_paths_file}": artifact_paths_file.short_path,
-                "%{bsdtar}": tar.tarinfo.binary.short_path,
                 "%{checkpoint}": checkpoint_path,
                 "%{class_path_file}": cp_file.short_path,
+                "%{dev_services_script}": dev_services_script,
                 "%{fail_fast}": "true" if ctx.attr.fail_fast else "false",
                 "%{fail_if_no_tests}": "true" if ctx.attr.fail_if_no_tests else "false",
                 "%{java_home}": java_runtime.java_home_runfiles_path,
@@ -539,6 +546,7 @@ def _test_impl(ctx, integration):
                 "%{test_selection}": shell.quote(",".join(ctx.attr.test_classes)),
                 "%{tool_jar}": tool_jar.short_path,
                 "%{workspace}": ctx.workspace_name,
+                "%{zstd}": zstd.zstdinfo.binary.short_path,
             },
         )
         launcher = worker_launcher
@@ -593,6 +601,12 @@ def _test_attrs(integration = False):
             doc = "The `quarkus_test_checkpoint` this test restores: its JVM resumes with the " +
                   "suite's test classes loaded and their applications augmented, and runs this " +
                   "test's classes.",
+        ),
+        "dev_services": attr.label(
+            providers = [QuarkusDevServicesInfo],
+            doc = "The `quarkus_dev_services` the test runs beside: before its JVM starts, its " +
+                  "launcher starts the Docker runtime, exports the images' variables and starts " +
+                  "the Compose project, waiting until every service is running.",
         ),
         "test_classes_directory": attr.label(
             providers = [QuarkusTestClassesDirectoryInfo],
@@ -727,7 +741,7 @@ quarkus_test = rule(
     test = True,
     provides = [QuarkusContinuousTestInfo],
     attrs = _test_attrs(),
-    toolchains = [_TAR_TOOLCHAIN_TYPE],
+    toolchains = [_ZSTD_TOOLCHAIN_TYPE],
     doc = """\
 Internal rule — use quarkus_test() macro from @rules_quarkus//quarkus:defs.bzl instead.
 
@@ -753,12 +767,13 @@ Services through the serialized TEST-mode ApplicationModel.
 
 def _quarkus_test_checkpoint_impl(ctx):
     test = ctx.attr.test
-    checkpoint = ctx.actions.declare_file(ctx.label.name + ".tar.zst")
+    checkpoint = ctx.actions.declare_directory(ctx.label.name + ".checkpoint")
     environment = dict(test[RunEnvironmentInfo].environment) if RunEnvironmentInfo in test else {}
 
-    # The test's launcher, run as the action, runs the suite's warm-up class, checkpoints the JVM
-    # after it and writes the checkpoint here (test_worker_launcher.sh.tpl).
-    environment["QUARKUS_TEST_CHECKPOINT_FILE"] = checkpoint.path
+    # The test's launcher, run as the action, runs the suite's warm-up class and checkpoints the
+    # JVM after it, and writes the image's core.img zstd-compressed, its engine file and the JVM's
+    # runtime directory into this directory (test_worker_launcher.sh.tpl).
+    environment["QUARKUS_TEST_CHECKPOINT_DIR"] = checkpoint.path
     environment["QUARKUS_TEST_WARM_UP_CLASS"] = ctx.attr.warm_up_test_class
     environment["QUARKUS_TEST_CHECKPOINT_TIMEOUT_SECONDS"] = str(ctx.attr.timeout_seconds)
     ctx.actions.run(
@@ -773,7 +788,7 @@ def _quarkus_test_checkpoint_impl(ctx):
     )
     return [
         DefaultInfo(files = depset([checkpoint])),
-        QuarkusTestCheckpointInfo(archive = checkpoint),
+        QuarkusTestCheckpointInfo(directory = checkpoint),
     ]
 
 quarkus_test_checkpoint = rule(
@@ -783,9 +798,10 @@ Checkpoints a quarkus_test's JVM after it has run the suite's warm-up test class
 
 The action runs `test`'s launcher, which runs the suite's classes in one JUnit Platform execution,
 `warm_up_test_class` first: it starts its application and warms the JVM. Before the next class the
-JVM checkpoints (Warp, -XX:CRaCEngine=warp), and the launcher writes the image and the JVM's
-runtime directory as one zstd-compressed tar, its output. Each quarkus_test of the suite but the
-warm-up class's names this as its `checkpoint`: it reads the archive from its inputs and restores
+JVM checkpoints (Warp, -XX:CRaCEngine=warp), and the launcher writes the image's core.img
+zstd-compressed, its engine file and the JVM's runtime directory into the action's output
+directory. Each quarkus_test of the suite but the warm-up class's names this as its `checkpoint`:
+it decompresses core.img from its inputs, puts the runtime directory back at its path and restores
 the JVM, whose execution goes on with its classes, in the running application when they share the
 warm-up class's test profile and resources. The action needs root and the kernel's mounts: its
 `exec_properties` must give it a Firecracker VM, as its tests'.""",
@@ -804,8 +820,9 @@ warm-up class's test profile and resources. The action needs root and the kernel
             mandatory = True,
             executable = True,
             cfg = "target",
-            doc = "A quarkus_test of the suite, or a test rule running one: its runfiles, which hold " +
-                  "the suite's test libraries, are those the suite's tests restore the JVM with.",
+            doc = "A quarkus_test of the suite: its runfiles, which hold the suite's test " +
+                  "libraries, are those the suite's tests restore the JVM with, and its " +
+                  "`dev_services` are started before its JVM, as theirs.",
         ),
     },
 )
