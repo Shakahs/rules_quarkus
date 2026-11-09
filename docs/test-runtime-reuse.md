@@ -18,8 +18,17 @@ keys, so incompatible runtime groups do not replace each other's JVM.
 
 The test execution properties enable Firecracker, `recycle-runner=true`,
 `allow-remote-snapshots=true` and `preserve-workspace=true`.
-`remote-snapshot-save-policy=always` and `snapshot-read-policy=newest` preserve
-the latest runtime, rather than repeatedly resuming an older cold snapshot.
+The application's `.bazelrc` sets `remote-snapshot-save-policy=none-available`
+and `snapshot-read-policy=local-first` through `test --remote_exec_header`
+overrides. Executors prefer cached local manifests and chunks, fall back to
+remote snapshots, and avoid creating another remote snapshot when a usable one
+exists. BuildBuddy can still refresh default-branch snapshots according to its
+write interval. A newly fetched remote manifest is cached locally for later runs.
+
+The original action properties (`always`/`newest`) remain in the platform solely
+to preserve existing snapshot keys. BuildBuddy's documented header overrides take
+precedence without changing that key. Changing or removing the action properties
+would unnecessarily discard the existing warm snapshot lineage.
 `runner-recycling-max-wait=5s` gives the previous executor a scheduling head
 start, subject to BuildBuddy's server-side scheduling-delay limit.
 
@@ -78,7 +87,7 @@ Runner keys include the runtime-mode version. Bump that version after changing
 the retained container layout or configuration. Keep independent checkpoint
 creation and ordinary nonresident test lineages separate from resident suites.
 
-Verified with uncached `//web/jvm:BillToResourceTest` actions on 2026-11-09:
+The following uncached actions used the original `always`/`newest` policies on 2026-11-09:
 invocation `d2b15b1c-b979-4c9a-9cdf-612ee63e84a9` started JVM PID 1810 cold;
 `f154c4d3-1e1a-4151-a133-d52becc6ab5e` reused that PID through hot reload,
 retained all four Compose container IDs and start times, and copied zero of
@@ -91,3 +100,20 @@ in 53.255 seconds. `SignInBrowserTest` reused PID 1819 from the preceding
 `VendorBrowserTest` action, retained all four containers, copied four changed
 files and passed all three methods in a 95.509-second action. This verifies
 cross-class reuse as well as repeated execution of the same class.
+
+The `none-available`/`local-first` overrides were verified with invocation
+`dd8e1660-2786-4c6b-816c-90b39e2f3ea5`: it resumed the existing snapshot,
+reported 352 local input-cache hits, fetched inputs in 122 ms and completed its
+test action in 56.374 seconds. Snapshot version 4 remained unchanged, with no
+local or remote snapshot save requested.
+
+After strengthening the bill-to grid assertion to check the complete returned
+record, invocation `ce9ba3b1-ecc3-4fc7-b52d-5812e488d0bb` passed all four methods
+in a 45.817-second test action (54.773 seconds including the build). It retained
+the snapshot key, JVM PID 1810 and four container IDs, copied three changed files
+out of 15,020 in 24 ms, fetched inputs in 593 ms and augmented in 9.704 seconds.
+Both runs resumed the same snapshot saved by invocation
+`2b2aa07a-2384-4057-8e7a-3e19d60fbc33`; the edited test did not require saving a
+replacement snapshot. Individual timing differences are not a controlled speedup
+measurement. An older snapshot can require applying the same code changes on
+each run; current declared inputs are synchronized before tests execute.
