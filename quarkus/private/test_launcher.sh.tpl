@@ -170,6 +170,7 @@ ARTIFACT_METADATA_DIR=""
 _cleanup_test_dirs() {
   local status=$?
   if [ -n "$DEV_SERVICES_SCRIPT" ]; then
+    save_dev_service_logs
     stop_dev_services || status=1
     release_dev_services_container_runtime || status=1
   fi

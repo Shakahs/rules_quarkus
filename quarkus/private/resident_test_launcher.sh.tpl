@@ -219,6 +219,9 @@ print_runtime_thread_dump() {
   sleep 2
   echo "Quarkus test-mode runtime log of this request, with its thread dump:" >&2
   print_request_runtime_log >&2
+  if [ -n "$DEV_SERVICES_SCRIPT" ]; then
+    save_dev_service_logs
+  fi
   exit 143
 }
 trap print_runtime_thread_dump TERM
@@ -232,6 +235,9 @@ wait "$!"
 FINAL_EXIT=$?
 trap - TERM
 print_request_runtime_log
+if [ -n "$DEV_SERVICES_SCRIPT" ]; then
+  save_dev_service_logs
+fi
 # A runtime that ended during the request leaves the request unanswered; say how it ended. The
 # action that started the runtime is its parent and has its exit status.
 RUNTIME_PID=$(cat "$RUNTIME_DIR/worker.pid")

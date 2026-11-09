@@ -14,6 +14,8 @@ DEV_SERVICES_COMPOSE_FILE=%{compose_file}
 DEV_SERVICES_COMPOSE_PROFILES=(%{compose_profiles})
 DEV_SERVICES_COMPOSE_PROJECT=%{compose_project}
 DEV_SERVICES_COMPOSE_PROJECT_IMAGES=(%{compose_project_images})
+# The Compose services whose logs each test action saves among its outputs.
+DEV_SERVICES_LOGGED_SERVICES=(%{logged_services})
 DEV_SERVICES_DOCKER_RUNTIME=%{docker_runtime}
 DEV_SERVICES_CONTAINER_STORE=%{container_store}
 DEV_SERVICES_CONTAINER_STORE_METADATA=%{container_store_metadata}
@@ -172,6 +174,25 @@ start_dev_services() {
       docker inspect --format 'retained service: {{index .Config.Labels "com.docker.compose.service"}} container={{.Id}} started_at={{.State.StartedAt}}' "$container"
     done
   fi
+}
+
+# Saves the logs of the `logged_services` among the test action's undeclared outputs, as
+# dev-services/<service>.log: every line the service's container printed since it started, a
+# retained container's earlier actions included, and a container that has since exited too. Bazel
+# uploads them with the action's results whatever its outcome.
+save_dev_service_logs() {
+  if [ -z "$DEV_SERVICES_COMPOSE_FILE" ] || [ -z "${TEST_UNDECLARED_OUTPUTS_DIR:-}" ] ||
+    [ "${#DEV_SERVICES_LOGGED_SERVICES[@]}" -eq 0 ]; then
+    return 0
+  fi
+  local directory="$TEST_UNDECLARED_OUTPUTS_DIR/dev-services" service
+  mkdir -p "$directory"
+  for service in "${DEV_SERVICES_LOGGED_SERVICES[@]}"; do
+    if ! docker compose "${DEV_SERVICES_COMPOSE_ARGUMENTS[@]}" logs --no-color --timestamps "$service" \
+      >"$directory/$service.log" 2>&1 </dev/null; then
+      log_dev_services_phase "the logs of $service could not be saved: $directory/$service.log"
+    fi
+  done
 }
 
 # Waits for each running service's readiness line: the regular expression its

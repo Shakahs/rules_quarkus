@@ -117,6 +117,7 @@ def _quarkus_dev_services_impl(ctx):
             "%{compose_profiles}": _shell_words(ctx.attr.compose_profiles),
             "%{compose_project}": _shell_words([ctx.attr.compose_project]),
             "%{compose_project_images}": _shell_words(ctx.attr.compose_project_images),
+            "%{logged_services}": _shell_words(ctx.attr.logged_services),
             "%{docker_runtime}": _shell_words([_runfile_path(ctx, docker_runtime.files_to_run.executable)]),
             "%{container_store}": _shell_words([_runfile_path(ctx, container_store_files[0]) if container_store_files else ""]),
             "%{container_store_metadata}": _shell_words([_runfile_path(ctx, ctx.file.container_store_metadata) if ctx.file.container_store_metadata else ""]),
@@ -191,6 +192,11 @@ quarkus_app's dev target names it as its `dev_services`.""",
         ),
         "compose_project_images": attr.string_list(
             doc = "The variables of the images the Compose project's services start.",
+        ),
+        "logged_services": attr.string_list(
+            doc = "Compose services whose logs each test action saves among its undeclared outputs, " +
+                  "as dev-services/<service>.log: every line the service's container printed, an " +
+                  "exited container's included.",
         ),
         "prebaked_service_data_paths": attr.string_dict(
             doc = "Each Compose service of `prebaked_service_data`, keyed to its data directory " +
