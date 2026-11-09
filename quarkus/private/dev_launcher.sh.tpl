@@ -28,13 +28,15 @@ CONTINUOUS_TEST_JVM_FLAGS_FILE="%{continuous_test_jvm_flags_file}"
 WORKSPACE_DIR="${RUNFILES_DIR}/%{workspace}"
 %{continuous_test_environment}
 
-# The container services dev mode runs beside (quarkus_dev_services): their images' variables, which
+# The container services dev mode runs beside (quarkus_dev_services): their images, loaded into this
+# machine's container runtime by their loaders, and their variables, which
 # the application's Dev Services start on this machine's Docker, and the name of the Compose project
 # its continuous tests find.
 DEV_SERVICES_SCRIPT="%{dev_services_script}"
 if [ -n "$DEV_SERVICES_SCRIPT" ]; then
   source "$RUNFILES_DIR/$DEV_SERVICES_SCRIPT"
-  export_dev_service_variables
+  load_dev_service_images
+  export_dev_service_compose_project
 fi
 
 # Build absolute-path classpath files for quarkifier (avoids E2BIG on Linux).

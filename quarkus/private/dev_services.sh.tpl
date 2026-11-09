@@ -6,6 +6,8 @@
 DEV_SERVICE_IMAGE_VARIABLES=(%{image_variables})
 DEV_SERVICE_IMAGE_DIGESTS=(%{image_digests})
 DEV_SERVICE_IMAGE_REPOSITORY=%{image_repository}
+# Each image's loader into dev mode's container runtime, in the order of the variables.
+DEV_SERVICE_IMAGE_LOADERS=(%{image_loaders})
 # The Compose project the tests start: its file, profiles, the prefix of its name and the images
 # whose digests complete it.
 DEV_SERVICES_COMPOSE_FILE=%{compose_file}
@@ -35,22 +37,44 @@ export_dev_service_images() {
   done
 }
 
-# Exports the image variables and, with a Compose file, the Compose project's name in
-# RULES_QUARKUS_COMPOSE_PROJECT, by which the application's test profile finds the project: its
-# prefix, then 16 hex digits of each of its images' digests, so a project of other images is
-# another project. Dev mode's continuous tests run under the test profile too.
-export_dev_service_variables() {
-  export_dev_service_images
+# Dev mode's images, on this machine's container runtime. Each image's loader loads it under the tag
+# `<repository>:<digest hex>`, which the image's variable names: a runtime without containerd's
+# image store, such as Podman or Docker's classic storage, rewrites the manifest on load, so the
+# image's digest no longer names it there (rules_img issue #76). Without loaders, the variables
+# name the images by digest, for the runtime to pull.
+load_dev_service_images() {
+  if [ "${#DEV_SERVICE_IMAGE_LOADERS[@]}" -eq 0 ]; then
+    export_dev_service_images
+    return 0
+  fi
+  local index digest
+  for index in "${!DEV_SERVICE_IMAGE_VARIABLES[@]}"; do
+    digest=$(<"$RUNFILES_DIR/${DEV_SERVICE_IMAGE_DIGESTS[$index]}")
+    RUNFILES_DIR="$RUNFILES_DIR" "$RUNFILES_DIR/${DEV_SERVICE_IMAGE_LOADERS[$index]}"
+    export "${DEV_SERVICE_IMAGE_VARIABLES[$index]}=$DEV_SERVICE_IMAGE_REPOSITORY:${digest#sha256:}"
+  done
+}
+
+# With a Compose file, exports the Compose project's name in RULES_QUARKUS_COMPOSE_PROJECT, by
+# which the application's test profile finds the project: its prefix, then 16 hex digits of each
+# of its images' digests, so a project of other images is another project. Dev mode's continuous
+# tests run under the test profile too. Both image names end in the digest's 64 hex digits.
+export_dev_service_compose_project() {
   if [ -z "$DEV_SERVICES_COMPOSE_FILE" ]; then
     return 0
   fi
-  local name="$DEV_SERVICES_COMPOSE_PROJECT" variable reference digest
+  local name="$DEV_SERVICES_COMPOSE_PROJECT" variable reference
   for variable in "${DEV_SERVICES_COMPOSE_PROJECT_IMAGES[@]}"; do
     reference="${!variable}"
-    digest="${reference##*@}"
-    name+="${digest:7:16}"
+    name+="${reference: -64:16}"
   done
   export RULES_QUARKUS_COMPOSE_PROJECT="$name"
+}
+
+# The tests' image variables and Compose project.
+export_dev_service_variables() {
+  export_dev_service_images
+  export_dev_service_compose_project
 }
 
 # The Docker daemon the services run on. A machine already running one with a snapshotter of its

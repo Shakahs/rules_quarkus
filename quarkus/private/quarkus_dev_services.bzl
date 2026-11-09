@@ -8,8 +8,8 @@ the test launchers and the dev launcher source:
   * a quarkus_test or quarkus_integration_test naming it as its `dev_services` starts the guest
     Docker runtime, exports the image variables and starts the Compose project, its services
     with `prebaked_service_data` starting from those declared data directories, before the JVM;
-  * a dev target naming it exports the image variables; its own Compose Dev Services start the
-    project.
+  * a dev target naming it loads the images with their `image_loaders` and exports the image
+    variables; its own Compose Dev Services start the project.
 """
 
 load("@bazel_skylib//lib:shell.bzl", "shell")
@@ -20,6 +20,7 @@ QuarkusDevServicesInfo = provider(
         "script": "The shell script the launchers source, which defines `start_dev_services` and `export_dev_service_images`.",
         "script_runfiles_path": "The script's path below a runfiles tree.",
         "runfiles": "The script's runfiles: the Docker runtime, the Compose file and the image digests.",
+        "dev_runfiles": "The runfiles of dev mode: `runfiles` and the image loaders.",
     },
 )
 
@@ -42,6 +43,19 @@ def _quarkus_dev_services_impl(ctx):
         image_variables.append(variable)
         image_digests.append(files[0])
         image_targets.append(target)
+    loaders_by_variable = {}
+    for target, variable in ctx.attr.image_loaders.items():
+        if variable not in image_variables:
+            fail("quarkus_dev_services '{}': image_loaders names {}, which no image sets".format(ctx.label.name, variable))
+        if variable in loaders_by_variable:
+            fail("quarkus_dev_services '{}': image_loaders names {} twice".format(ctx.label.name, variable))
+        loaders_by_variable[variable] = target
+    if loaders_by_variable and len(loaders_by_variable) != len(image_variables):
+        fail("quarkus_dev_services '{}': image_loaders must load every image, missing {}".format(
+            ctx.label.name,
+            [variable for variable in image_variables if variable not in loaders_by_variable],
+        ))
+    image_loaders = [loaders_by_variable[variable] for variable in image_variables] if loaders_by_variable else []
     for variable in ctx.attr.compose_project_images:
         if variable not in image_variables:
             fail("quarkus_dev_services '{}': compose_project_images names {}, which no image sets".format(ctx.label.name, variable))
@@ -108,15 +122,25 @@ def _quarkus_dev_services_impl(ctx):
             "%{container_store_metadata}": _shell_words([_runfile_path(ctx, ctx.file.container_store_metadata) if ctx.file.container_store_metadata else ""]),
             "%{image_digests}": _shell_words([_runfile_path(ctx, digest) for digest in image_digests]),
             "%{image_repository}": _shell_words([ctx.attr.image_repository]),
+            "%{image_loaders}": _shell_words([_runfile_path(ctx, loader[DefaultInfo].files_to_run.executable) for loader in image_loaders]),
             "%{image_variables}": _shell_words(image_variables),
         },
     )
     runfiles = ctx.runfiles(
         files = [script, prebaked_service_data_compose_file, docker_runtime.files_to_run.executable] + container_store_files + container_store_metadata_files + prebaked_directories + image_digests + ([ctx.file.compose_file] if ctx.file.compose_file else []),
     ).merge_all([docker_runtime.default_runfiles] + [target[DefaultInfo].default_runfiles for target in image_targets])
+    dev_runfiles = runfiles.merge_all([
+        ctx.runfiles(files = [loader[DefaultInfo].files_to_run.executable]).merge(loader[DefaultInfo].default_runfiles)
+        for loader in image_loaders
+    ])
     return [
         DefaultInfo(files = depset([script]), runfiles = runfiles),
-        QuarkusDevServicesInfo(script = script, script_runfiles_path = _runfile_path(ctx, script), runfiles = runfiles),
+        QuarkusDevServicesInfo(
+            script = script,
+            script_runfiles_path = _runfile_path(ctx, script),
+            runfiles = runfiles,
+            dev_runfiles = dev_runfiles,
+        ),
     ]
 
 quarkus_dev_services = rule(
@@ -132,6 +156,14 @@ quarkus_app's dev target names it as its `dev_services`.""",
                   "variable that names it to the Compose file and the application's configuration: " +
                   "`<image_repository>@<digest>`. A digest file's runfiles are the image's: a test " +
                   "runs only once they exist, such as the image's publication to the registry.",
+        ),
+        "image_loaders": attr.label_keyed_string_dict(
+            cfg = "target",
+            doc = "Each image's loader into dev mode's container runtime (rules_img's `image_load`), " +
+                  "keyed to the image's variable. Given, it loads every image, each tagged " +
+                  "`<image_repository>:<digest hex>`: a runtime without containerd's image store " +
+                  "rewrites the manifest on load, so the digest no longer names the image. Dev mode " +
+                  "runs the loaders and names each image by that tag; tests are unaffected.",
         ),
         "image_repository": attr.string(
             mandatory = True,

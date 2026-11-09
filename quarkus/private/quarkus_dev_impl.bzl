@@ -175,7 +175,7 @@ def _quarkus_dev_impl(ctx):
     if continuous_tests:
         runfiles = runfiles.merge(continuous_tests.runfiles)
     if ctx.attr.dev_services:
-        runfiles = runfiles.merge(ctx.attr.dev_services[QuarkusDevServicesInfo].runfiles)
+        runfiles = runfiles.merge(ctx.attr.dev_services[QuarkusDevServicesInfo].dev_runfiles)
 
     return [
         DefaultInfo(executable = launcher, runfiles = runfiles),
