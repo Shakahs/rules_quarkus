@@ -9,9 +9,10 @@ TOOL_JAR="${WORKSPACE_DIR}/%{tool_jar}"
 WORKER_JAR="${WORKSPACE_DIR}/%{worker_jar}"
 WORKER_MAIN=com.clementguillot.quarkifier.testing.runtime.GuestTestWorker
 IDENTITY=$(cat "${WORKSPACE_DIR}/%{identity}")
-# Everything the runtimes copy out of the action's workspace is held in RAM, on a ramfs mounted
-# here once per guest: their runfiles, the staged copies of the dev modules, and the sessions,
-# whose generations hard-link those copies and so must be on the same file system.
+# Everything the runtimes copy out of the action's workspace is kept here, on the guest's own root
+# disk, which outlives each action and is saved with the VM snapshot: their runfiles, the staged
+# copies of the dev modules, and the sessions, whose generations hard-link those copies and so must
+# be on the same file system. The disk keeps them out of guest memory and memory snapshots.
 RUNTIMES_ROOT=/tmp/rules-quarkus
 # The key is a declared Bazel output covering what the runtime's JVM keeps: its JDK, its flags and
 # its system classpath. A missing VM snapshot simply leaves no socket, and follows the same
@@ -24,7 +25,7 @@ RETAINED_RUNFILES_DIR="$RUNTIMES_ROOT/runfiles"
 RETAINED_WORKSPACE_DIR="$RETAINED_RUNFILES_DIR/%{workspace}"
 %{runfiles_env}
 # The runtime key covers the JDK and the worker, so once a runtime for this key runs, or this
-# action has synchronized the runtime's runfiles, their staged copies in RAM are this action's own
+# action has synchronized the runtime's runfiles, their staged copies are this action's own
 # files, and the launcher's JVMs read them from there rather than from the action's workspace.
 RETAINED_JAVA="$RETAINED_WORKSPACE_DIR/%{java_home}/bin/java"
 # The worker and the Quarkifier run their file operations in StructuredTaskScope, a preview API in
@@ -70,31 +71,10 @@ runtime_is_serving() {
   [ -S "$ENDPOINT" ] && recorded_runtime_is_running "$RUNTIME_DIR"
 }
 
-if ! awk -v root="$RUNTIMES_ROOT" '$2 == root && $3 == "ramfs" {found = 1} END {exit !found}' /proc/mounts; then
-  # The mount hides what an earlier launcher left on disk there, so a runtime that is still
-  # running from it is terminated first.
-  for replaced_runtime_dir in "$RUNTIMES_ROOT"/*/; do
-    terminate_recorded_runtime "${replaced_runtime_dir%/}"
-  done
-  log_launcher_phase "Quarkus test launcher: mounting a ramfs at $RUNTIMES_ROOT"
-  mkdir -p "$RUNTIMES_ROOT"
-  mount -t ramfs ramfs "$RUNTIMES_ROOT"
-fi
-# The guest's processors and the mount the action's runfiles are read from bound how fast a
-# runtime's runfiles are copied.
-log_launcher_phase "Quarkus test launcher: $(nproc) processors; runfiles read from $PWD on $(findmnt --noheadings --output TARGET,SOURCE,FSTYPE,OPTIONS --target "$PWD"); runtime $IDENTITY"
-
-# Only the resident JVM survives the action. Its digest-based staging reads packed artifacts
-# here while preparing the request, then releases the image before workspace recycling.
-AUGMENTATION_INPUTS_DIR=/tmp/quarkus-action-augmentation
-if [ -n "%{augmentation_inputs}" ]; then
-  mkdir -p "$AUGMENTATION_INPUTS_DIR"
-  mount -t squashfs -o loop,ro "$WORKSPACE_DIR/%{augmentation_inputs}" "$AUGMENTATION_INPUTS_DIR"
-  TOOL_JAR="$AUGMENTATION_INPUTS_DIR/%{workspace}/%{tool_jar}"
-  WORKER_JAR="$AUGMENTATION_INPUTS_DIR/%{workspace}/%{worker_jar}"
-  ACTION_GUEST_TEST_WORKER=("$JAVA" "${WORKER_JVM_FLAGS[@]}" -cp "$WORKER_JAR" "$WORKER_MAIN")
-  trap 'umount "$AUGMENTATION_INPUTS_DIR"' EXIT
-fi
+mkdir -p "$RUNTIMES_ROOT"
+# The guest's processors and the mounts the action's runfiles are read from and staged to bound how
+# fast a runtime's runfiles are copied.
+log_launcher_phase "Quarkus test launcher: $(nproc) processors; runfiles read from $PWD on $(findmnt --noheadings --output TARGET,SOURCE,FSTYPE,OPTIONS --target "$PWD"); staged on $(findmnt --noheadings --output TARGET,SOURCE,FSTYPE,OPTIONS --target "$RUNTIMES_ROOT"); runtime $IDENTITY"
 
 # Retained containers use guest-owned backing files, not the action's workspace device.
 DEV_SERVICES_SCRIPT="%{dev_services_script}"
@@ -131,9 +111,6 @@ TEST_RUNTIME_ARGS=(
   --synchronize-runtime-runfiles "${WORKSPACE_DIR}/%{runtime_staged_file_digests}"
   --request-output "$REQUEST_FILE"
 )
-if [ -n "%{augmentation_inputs}" ]; then
-  TEST_RUNTIME_ARGS+=(--augmentation-runfiles "$AUGMENTATION_INPUTS_DIR")
-fi
 
 # Other repositories' files are reached through the main repository's directory ("_main/../"),
 # which must exist even when the runtime reads no file of the main repository.

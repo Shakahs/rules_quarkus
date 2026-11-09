@@ -44,14 +44,14 @@ JVM or container must not hold files on that device.
 Bazel model assembly uses upstream persistent-worker input digests to produce
 the runtime identity, session plan and file-digest manifests. The identity covers
 the configured JDK, JVM flags, worker and system classpath. The resident runtime
-stages files on guest RAM outside the workspace, copying only changed digests.
+stages files on the guest's root disk outside the workspace, copying only
+changed digests. That disk outlives each action and is saved with the VM
+snapshot, so staged files stay out of guest memory and memory snapshots.
 Session generations hard-link their staged classes. No runtime file is rehashed.
 
-Augmentation artifacts arrive in a shared LZ4 SquashFS image, without duplicate
-raw application artifacts in the test runfiles. The launcher mounts that image
-only while preparing the request and releases it at action exit. The staging
-operation reads packed artifacts from that mount and JDK/data from ordinary
-runfiles.
+Augmentation artifacts are ordinary test runfiles. The executor links unchanged
+inputs from its file cache, and the staging operation copies them from the
+action's runfiles.
 
 The container launcher retains the prepared zstd SquashFS image and sparse ext4
 metadata backing file outside the workspace once per image-derived Compose

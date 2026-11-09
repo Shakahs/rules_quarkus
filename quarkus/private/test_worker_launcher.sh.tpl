@@ -16,7 +16,6 @@ TEST_JVM_ROOT=/tmp/rules-quarkus
 # The action's runfiles, bind-mounted.
 RUNTIME_RUNFILES_DIR="$TEST_JVM_ROOT/runfiles"
 RUNTIME_WORKSPACE_DIR="$RUNTIME_RUNFILES_DIR/%{workspace}"
-AUGMENTATION_INPUTS_DIR="$TEST_JVM_ROOT/augmentation-inputs"
 # The test's environment, its runfiles paths under that mount: the same values in the checkpointed
 # JVM and the JVM restored from it, which reads its runfiles through the mount.
 %{runfiles_env}
@@ -83,7 +82,7 @@ if [ -n "$DEV_SERVICES_SCRIPT" ]; then
 fi
 # A recycled VM still holds the previous action's runfiles mount, and a restoring action's runtime
 # directory mount.
-for previous_mount in "$RUNTIME_RUNFILES_DIR" "$RUNTIME_DIR" "$AUGMENTATION_INPUTS_DIR"; do
+for previous_mount in "$RUNTIME_RUNFILES_DIR" "$RUNTIME_DIR"; do
   if mountpoint -q "$previous_mount"; then
     umount --lazy "$previous_mount"
   fi
@@ -109,13 +108,6 @@ release_test_jvm_resources() {
   if ! unmount_checkpoint_image; then
     status=1
   fi
-  if mountpoint -q "$AUGMENTATION_INPUTS_DIR"; then
-    if ! umount "$AUGMENTATION_INPUTS_DIR"; then
-      status=1
-    else
-      log_launcher_phase "augmentation inputs unmounted"
-    fi
-  fi
   if [ -n "${dev_services_ready_fd:-}" ]; then
     exec {dev_services_ready_fd}>&-
     rm -f "$QUARKUS_TEST_DEV_SERVICES_READY_PIPE"
@@ -135,18 +127,6 @@ release_test_jvm_resources() {
   exit "$status"
 }
 trap release_test_jvm_resources EXIT
-
-AUGMENTATION_RUNFILES_DIR="$RUNTIME_RUNFILES_DIR"
-AUGMENTATION_WORKSPACE_DIR="$RUNTIME_WORKSPACE_DIR"
-if [ -n "%{augmentation_inputs}" ]; then
-  augmentation_image=$(realpath -e "$WORKSPACE_DIR/%{augmentation_inputs}")
-  mkdir -p "$AUGMENTATION_INPUTS_DIR"
-  mount -t squashfs -o loop,ro "$augmentation_image" "$AUGMENTATION_INPUTS_DIR"
-  AUGMENTATION_RUNFILES_DIR="$AUGMENTATION_INPUTS_DIR"
-  AUGMENTATION_WORKSPACE_DIR="$AUGMENTATION_INPUTS_DIR/%{workspace}"
-  TOOL_JAR="$AUGMENTATION_WORKSPACE_DIR/%{tool_jar}"
-  log_launcher_phase "augmentation inputs mounted directly: $augmentation_image -> $AUGMENTATION_INPUTS_DIR (SquashFS/LZ4)"
-fi
 
 # The JVM's runtime directory: the checkpoint's runtime/, mounted. The checkpointed JVM writes it in
 # the checkpoint action's output; the restored JVM finds there, in its action's inputs, the files it
@@ -240,7 +220,7 @@ await_test_jvm() {
 prepare_test_jvm() {
   local artifact_paths
   artifact_paths=$(mktemp "$TEST_TMPDIR/artifact-paths.XXXXXX")
-  CP_PREFIX="${AUGMENTATION_WORKSPACE_DIR}/" awk \
+  CP_PREFIX="${RUNTIME_WORKSPACE_DIR}/" awk \
     'BEGIN{FS="\t"; OFS=FS; p=ENVIRON["CP_PREFIX"]} NF==2 {$2=p $2; print}' \
     <"${WORKSPACE_DIR}/%{artifact_paths_file}" >"$artifact_paths"
   mkdir -p "$RUNTIME_TMPDIR"
@@ -251,12 +231,12 @@ prepare_test_jvm() {
     --runtime-dir "$RUNTIME_DIR" \
     --application-model "${WORKSPACE_DIR}/%{model_file}" \
     --artifact-paths-file "$artifact_paths" \
-    --action-runfiles "$AUGMENTATION_RUNFILES_DIR" \
-    --runtime-runfiles "$AUGMENTATION_RUNFILES_DIR" \
-    --runtime-workspace "$AUGMENTATION_WORKSPACE_DIR" \
+    --action-runfiles "$RUNTIME_RUNFILES_DIR" \
+    --runtime-runfiles "$RUNTIME_RUNFILES_DIR" \
+    --runtime-workspace "$RUNTIME_WORKSPACE_DIR" \
     --class-path-file "${WORKSPACE_DIR}/%{class_path_file}" \
-    --test-classes-dir "$AUGMENTATION_WORKSPACE_DIR/%{test_classes_directory}" \
-    --test-jvm-entry-point-jar "$AUGMENTATION_WORKSPACE_DIR/%{test_jvm_entry_point_jar}" \
+    --test-classes-dir "$RUNTIME_WORKSPACE_DIR/%{test_classes_directory}" \
+    --test-jvm-entry-point-jar "$RUNTIME_WORKSPACE_DIR/%{test_jvm_entry_point_jar}" \
     --java-arguments-output "$RUNTIME_DIR/test-jvm-arguments"
 }
 

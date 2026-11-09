@@ -59,9 +59,6 @@ public final class ResidentTestRuntimeCommand implements Callable<Integer> {
       description = "This action's runfiles directory.")
   private Path actionRunfiles;
 
-  @Option(names = "--augmentation-runfiles", description = "Mounted compressed augmentation inputs.")
-  private Path augmentationRunfiles;
-
   @Option(
       names = "--runtime-runfiles",
       required = true,
@@ -154,7 +151,7 @@ public final class ResidentTestRuntimeCommand implements Callable<Integer> {
             sessionPlan, artifactPaths, moduleFileDigests, actionRunfiles);
     logPreparationPhase("synchronizing the runtime's runfiles");
     ResidentTestRuntimeSession.synchronizeRuntimeRunfiles(
-        stagedFileDigestsFile, devModules, actionRunfiles, runtimeRunfiles, augmentationRunfiles);
+        stagedFileDigestsFile, devModules, actionRunfiles, runtimeRunfiles);
     logPreparationPhase("synchronized the runtime's runfiles");
     List<DevSession.Module> modules =
         DevSession.resolveModules(

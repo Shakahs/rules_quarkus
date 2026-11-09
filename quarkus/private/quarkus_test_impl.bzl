@@ -19,7 +19,6 @@ load("@rules_java//java/common:java_common.bzl", "java_common")
 load("@rules_java//java/common:java_info.bzl", "JavaInfo")
 load("//quarkus:providers.bzl", "QuarkusAppInfo", "QuarkusNativeInfo")
 load("//quarkus/private:application_model_aspect.bzl", "QuarkusBazelTargetGraphInfo", "has_maven_artifact", "model_root_ids", "quarkus_application_model_aspect")
-load("//quarkus/private:augmentation_inputs.bzl", "compress_augmentation_inputs")
 load("//quarkus/private:build_properties.bzl", "validate_build_property_keys", "write_build_properties")
 load("//quarkus/private:classpath_utils.bzl", "collect_deployment_classpath", "collect_extension_runtime_jars", "collect_local_app_jars", "collect_runtime_classpath", "quarkus_extension_deployment_classpath_aspect", "write_runfiles_paths_file")
 load("//quarkus/private:coverage_transition.bzl", "disable_coverage_transition", "single_transitioned_target")
@@ -496,17 +495,6 @@ def _test_impl(ctx, integration):
 
     tool_jar = ctx.file.quarkifier_tool
     java_runtime = ctx.attr._java_runtime[java_common.JavaRuntimeInfo]
-    core_deployment_classpath = collect_runtime_classpath([ctx.attr.core_deployment_deps]) if resident_mode else depset()
-    augmentation_image = ctx.file.augmentation_inputs if test_mode or resident_mode else None
-    if (test_mode or resident_mode) and not augmentation_image and ctx.attr.augmentation_mksquashfs:
-        augmentation_image = compress_augmentation_inputs(
-            ctx,
-            depset(
-                direct = [tool_jar] + ([ctx.file.guest_test_worker] if resident_mode else [ctx.file.test_jvm_entry_point, test_classes.directory]),
-                transitive = [runtime_model_artifacts, core_deployment_classpath],
-            ),
-            ctx.attr.augmentation_mksquashfs,
-        )
     if (test_mode or resident_mode) and (ctx.attr.test_packages or not ctx.attr.test_classes):
         fail("quarkus_test rule '{}': the test JVM selects the classes test_classes names, not packages".format(ctx.label.name))
     if ctx.attr.checkpoint and not test_mode:
@@ -560,16 +548,14 @@ def _test_impl(ctx, integration):
         is_executable = True,
     )
 
-    direct_runfiles = [cp_file, direct_jars_file, artifact_paths_file, model, ctx.file._reports_helper] + coverage_files
-    if not augmentation_image:
-        direct_runfiles.append(tool_jar)
+    direct_runfiles = [cp_file, direct_jars_file, artifact_paths_file, model, ctx.file._reports_helper, tool_jar] + coverage_files
     if coverage_jars_file:
         direct_runfiles.append(coverage_jars_file)
     if integration:
         direct_runfiles.append(integration_artifact.artifact)
     runfiles = ctx.runfiles(
         files = direct_runfiles,
-        transitive_files = depset(transitive = [java_runtime.files] + ([] if augmentation_image else [runtime_model_artifacts])),
+        transitive_files = depset(transitive = [java_runtime.files, runtime_model_artifacts]),
     )
     if coverage_runfiles:
         runfiles = runfiles.merge(coverage_runfiles)
@@ -652,8 +638,8 @@ def _test_impl(ctx, integration):
             inputs = depset([key_inputs, core_deployment_classpath_inputs, staged_inputs, model_candidates, configuration], transitive = [worker_inputs, core_deployment_classpath, model_artifacts]),
         )
         runfiles = runfiles.merge(ctx.runfiles(
-            files = [identity, staged_file_digests, dev_module_digests, test_session_plan, runtime_class_path, build_properties_file] + ([augmentation_image] if augmentation_image else [ctx.file.guest_test_worker]),
-            transitive_files = core_deployment_classpath if not augmentation_image else depset(),
+            files = [identity, staged_file_digests, dev_module_digests, test_session_plan, runtime_class_path, build_properties_file, ctx.file.guest_test_worker],
+            transitive_files = core_deployment_classpath,
         ))
 
         worker_launcher = ctx.actions.declare_file(ctx.label.name + "_worker_test.sh")
@@ -662,7 +648,6 @@ def _test_impl(ctx, integration):
             output = worker_launcher,
             is_executable = True,
             substitutions = {
-                "%{augmentation_inputs}": augmentation_image.short_path if augmentation_image else "",
                 "%{dev_services_script}": dev_services_script,
                 "%{app_name}": application_name,
                 "%{artifact_paths_file}": artifact_paths_file.short_path,
@@ -690,11 +675,7 @@ def _test_impl(ctx, integration):
         if not ctx.file.test_jvm_entry_point:
             fail("quarkus_test rule '{}': the test JVM requires the entry point supplied by quarkus_test".format(ctx.label.name))
         test_jvm_flags = _TEST_JVM_FLAGS + _build_property_system_properties(declared_build_properties) + ctx.attr.jvm_flags
-        test_jvm_files = [ctx.file._test_runtime_resource_policies]
-        if augmentation_image:
-            test_jvm_files.append(augmentation_image)
-        else:
-            test_jvm_files.extend([ctx.file.test_jvm_entry_point, test_classes.directory])
+        test_jvm_files = [ctx.file._test_runtime_resource_policies, ctx.file.test_jvm_entry_point, test_classes.directory]
         checkpoint_tools = [ctx.attr.checkpoint_mksquashfs]
         for tool in checkpoint_tools:
             if tool:
@@ -716,7 +697,6 @@ def _test_impl(ctx, integration):
             is_executable = True,
             substitutions = {
                 "%{artifact_paths_file}": artifact_paths_file.short_path,
-                "%{augmentation_inputs}": augmentation_image.short_path if augmentation_image else "",
                 "%{checkpoint}": checkpoint_path,
                 "%{checkpoint_image_helper}": ctx.file._checkpoint_image_helper.short_path,
                 "%{checkpoint_mksquashfs}": ctx.executable.checkpoint_mksquashfs.short_path if ctx.executable.checkpoint_mksquashfs else "",
@@ -758,7 +738,6 @@ def _test_impl(ctx, integration):
         DefaultInfo(executable = launcher, runfiles = runfiles),
         OutputGroupInfo(
             quarkus_model = depset([model]),
-            augmentation_inputs = depset([augmentation_image] if augmentation_image else []),
         ),
         RunEnvironmentInfo(
             environment = environment,
@@ -800,15 +779,6 @@ def _test_attrs(integration = False):
             doc = "The `quarkus_test_checkpoint` this test restores: its JVM resumes with the " +
                   "suite's test classes loaded and their applications augmented, and runs this " +
                   "test's classes.",
-        ),
-        "augmentation_inputs": attr.label(
-            allow_single_file = [".squashfs"],
-            doc = "The suite's shared LZ4 SquashFS containing model artifacts, test classes and the JVM entry point at their runfiles paths. Packed artifacts are omitted from this test's runfiles.",
-        ),
-        "augmentation_mksquashfs": attr.label(
-            executable = True,
-            cfg = "exec",
-            doc = "mksquashfs used by the suite's checkpoint test to build its shared augmentation_inputs output group. Only the build action needs this executable.",
         ),
         "checkpoint_mksquashfs": attr.label(
             executable = True,

@@ -257,16 +257,6 @@ public final class ResidentTestRuntimeSession {
       Path actionRunfiles,
       Path runtimeRunfiles)
       throws IOException {
-    synchronizeRuntimeRunfiles(stagedFileDigests, devModules, actionRunfiles, runtimeRunfiles, null);
-  }
-
-  public static void synchronizeRuntimeRunfiles(
-      Path stagedFileDigests,
-      StagedDevModules devModules,
-      Path actionRunfiles,
-      Path runtimeRunfiles,
-      Path augmentationRunfiles)
-      throws IOException {
     Path record = runtimeRunfiles.resolve(STAGED_FILE_DIGESTS);
     Map<String, String> wantedDigests;
     Map<String, String> stagedDigests;
@@ -308,10 +298,8 @@ public final class ResidentTestRuntimeSession {
           long directoryStart = System.nanoTime();
           Files.createDirectories(staged.getParent());
           long fileStart = System.nanoTime();
-          Path source = augmentationRunfiles != null && Files.exists(augmentationRunfiles.resolve(stagedPath))
-              ? augmentationRunfiles.resolve(stagedPath) : actionRunfiles.resolve(stagedPath);
           Files.copy(
-              source,
+              actionRunfiles.resolve(stagedPath),
               staged,
               StandardCopyOption.REPLACE_EXISTING,
               StandardCopyOption.COPY_ATTRIBUTES);

@@ -20,32 +20,6 @@ class RuntimeRunfilesSynchronizationTest {
   @TempDir Path temp;
 
   @Test
-  void stagePackedArtifactsAndOrdinaryRunfilesWithoutRecopyingUnchangedFiles() throws IOException {
-    Path actionRunfiles = Files.createDirectories(temp.resolve("action.runfiles"));
-    Path packedRunfiles = Files.createDirectories(temp.resolve("packed.runfiles"));
-    Path runtimeRunfiles = temp.resolve("runtime.runfiles");
-    Files.createDirectories(actionRunfiles.resolve("jdk/bin"));
-    Files.writeString(actionRunfiles.resolve("jdk/bin/java"), "jdk");
-    Files.createDirectories(packedRunfiles.resolve("maven"));
-    Files.writeString(packedRunfiles.resolve("maven/application.jar"), "packed jar");
-    Path digests = Files.write(temp.resolve("digests.txt"), List.of(
-        "jdk/bin/java\tjava-digest/3",
-        "maven/application.jar\tjar-digest/10"));
-
-    ResidentTestRuntimeSession.synchronizeRuntimeRunfiles(
-        digests, NO_DEV_MODULES, actionRunfiles, runtimeRunfiles, packedRunfiles);
-    Path stagedJar = runtimeRunfiles.resolve("maven/application.jar");
-    Object stagedJarIdentity = fileKey(stagedJar);
-    assertEquals("packed jar", Files.readString(stagedJar));
-    assertEquals("jdk", Files.readString(runtimeRunfiles.resolve("jdk/bin/java")));
-    assertFalse(Files.exists(actionRunfiles.resolve("maven/application.jar")));
-
-    ResidentTestRuntimeSession.synchronizeRuntimeRunfiles(
-        digests, NO_DEV_MODULES, actionRunfiles, runtimeRunfiles, packedRunfiles);
-    assertEquals(stagedJarIdentity, fileKey(stagedJar));
-  }
-
-  @Test
   void copyOnlyChangedFilesAndDeleteFilesNoLongerStaged() throws IOException {
     Path actionRunfiles = temp.resolve("action.runfiles");
     Path runtimeRunfiles = temp.resolve("runtime-runfiles");
