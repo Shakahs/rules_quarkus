@@ -31,14 +31,12 @@ TEST_JVM_LOG="$TEST_JVM_ROOT/test-jvm.log"
 # The JVM's JUnit XML reports. The checkpointed JVM's report listener holds this path, and writes
 # the restoring action's reports there.
 REPORTS_DIR="$TEST_JVM_ROOT/reports"
-CHECKPOINT_CACHE_DIR="$TEST_JVM_ROOT/checkpoints"
-CHECKPOINT_LZ4="$WORKSPACE_DIR/%{checkpoint_lz4}"
-CHECKPOINT_TAR="$WORKSPACE_DIR/%{checkpoint_tar}"
-CHECKPOINT_B3SUM="$WORKSPACE_DIR/%{checkpoint_b3sum}"
+CHECKPOINT_MOUNT_DIR="$TEST_JVM_ROOT/checkpoint-image"
+CHECKPOINT_MKSQUASHFS="$WORKSPACE_DIR/%{checkpoint_mksquashfs}"
 source "$WORKSPACE_DIR/%{checkpoint_image_helper}"
 
-# The declared output holds the LZ4-compressed Warp image, the runtime directory and services'
-# data. Warp writes and maps its uncompressed image on the executor's larger scratch disk.
+# The declared output holds the zstd-compressed SquashFS Warp image, the runtime directory and
+# services' data. Warp writes on scratch and restores directly from the mounted compressed input.
 CHECKPOINT="%{checkpoint}"
 if [ -n "${QUARKUS_TEST_CHECKPOINT_DIR:-}" ]; then
   LAUNCH_MODE=checkpoint
@@ -50,13 +48,11 @@ elif [ -n "$CHECKPOINT" ]; then
 else
   LAUNCH_MODE=start
 fi
-if [ "$LAUNCH_MODE" != start ]; then
-  for checkpoint_tool in "$CHECKPOINT_LZ4" "$CHECKPOINT_TAR" "$CHECKPOINT_B3SUM"; do
-    if [ ! -f "$checkpoint_tool" ] || [ ! -x "$checkpoint_tool" ]; then
-      echo "ERROR: checkpoint_lz4, checkpoint_tar and checkpoint_b3sum must name executable tools" >&2
-      exit 1
-    fi
-  done
+if [ "$LAUNCH_MODE" = checkpoint ]; then
+  if [ ! -f "$CHECKPOINT_MKSQUASHFS" ] || [ ! -x "$CHECKPOINT_MKSQUASHFS" ]; then
+    echo "ERROR: checkpoint_mksquashfs must name an executable tool" >&2
+    exit 1
+  fi
 fi
 if [ -z "${TEST_TMPDIR:-}" ]; then
   echo "ERROR: TEST_TMPDIR is not set; Quarkus tests run through 'bazel test'" >&2
@@ -108,6 +104,9 @@ release_test_jvm_resources() {
   fi
   if [ -n "${checkpoint_capture_dir:-}" ]; then
     rm -rf "$checkpoint_capture_dir"
+  fi
+  if ! unmount_checkpoint_image; then
+    status=1
   fi
   if [ -n "${dev_services_ready_fd:-}" ]; then
     exec {dev_services_ready_fd}>&-
@@ -246,8 +245,7 @@ export QUARKUS_TEST_FAIL_FAST=%{fail_fast}
 export QUARKUS_TEST_FAIL_IF_NO_TESTS=%{fail_if_no_tests}
 case "$LAUNCH_MODE" in
   checkpoint)
-    mkdir -p "$CHECKPOINT_CACHE_DIR"
-    checkpoint_capture_dir=$(mktemp -d "$CHECKPOINT_CACHE_DIR/.capture.XXXXXX")
+    checkpoint_capture_dir=$(mktemp -d "$TEST_JVM_ROOT/checkpoint-capture.XXXXXX")
     CHECKPOINT_IMAGE_DIR="$checkpoint_capture_dir/image"
     prepare_test_jvm
     # The JVM runs the suite's warm-up class, which starts its application, and checkpoints before
@@ -278,7 +276,7 @@ case "$LAUNCH_MODE" in
       stop_checkpointed_services "$CHECKPOINT_OUTPUT/services"
     fi
     log_launcher_phase "test JVM checkpointed: $(du -sh "$CHECKPOINT_IMAGE_DIR/core.img" | cut -f1) core.img, $(du -sh "$CHECKPOINT_OUTPUT/runtime" | cut -f1) runtime directory"
-    compress_checkpoint_image "$CHECKPOINT_IMAGE_DIR" "$CHECKPOINT_OUTPUT" "$CHECKPOINT_CACHE_DIR"
+    compress_checkpoint_image "$CHECKPOINT_IMAGE_DIR" "$CHECKPOINT_OUTPUT"
     rm -rf "$checkpoint_capture_dir"
     exit 0
     ;;
@@ -291,7 +289,7 @@ case "$LAUNCH_MODE" in
       # The JVM does not inherit this descriptor; its hook opens the pipe after restore.
       exec {dev_services_ready_fd}<>"$QUARKUS_TEST_DEV_SERVICES_READY_PIPE"
       (
-        # Startup overlaps hashing/decompression as well as JVM restore. Terminate the launcher
+        # Startup overlaps checkpoint mounting and JVM restore. Terminate the launcher
         # on failure: its exit trap stops a JVM if launched and cleans up the containers.
         trap 'status=$?; if [ "$status" -ne 0 ]; then log_launcher_phase "Dev Services startup failed with $status"; kill -TERM $$ 2>/dev/null || true; fi' EXIT
         start_dev_services restore "$CHECKPOINT_INPUT/services"
@@ -302,7 +300,7 @@ case "$LAUNCH_MODE" in
       dev_services_pid=$!
     fi
     log_launcher_phase "preparing checkpoint image while Dev Services start"
-    restore_checkpoint_image "$CHECKPOINT_INPUT" "$CHECKPOINT_CACHE_DIR"
+    mount_checkpoint_image "$CHECKPOINT_INPUT" "$CHECKPOINT_MOUNT_DIR"
     launch_test_jvm -XX:CRaCRestoreFrom="$CHECKPOINT_IMAGE_DIR"
     log_launcher_phase "test JVM pid=$test_jvm_pid restoring the suite's started application"
     ;;

@@ -120,7 +120,7 @@ _TEST_JVM_FLAGS = [
 QuarkusTestCheckpointInfo = provider(
     doc = "A test checkpoint: a test JVM that has run a suite's warm-up class, its application started.",
     fields = {
-        "directory": "The checkpoint: a directory holding image.tar.lz4, the compressed Warp " +
+        "directory": "The checkpoint: a directory holding image.squashfs, the zstd-compressed Warp " +
                      "image, and runtime/, the JVM's runtime " +
                      "directory as is: its application model, its working directory and the files " +
                      "Quarkus wrote before the checkpoint.",
@@ -552,7 +552,7 @@ def _test_impl(ctx, integration):
             fail("quarkus_test rule '{}': the test JVM requires the entry point supplied by quarkus_test".format(ctx.label.name))
         test_jvm_flags = _TEST_JVM_FLAGS + _build_property_system_properties(declared_build_properties) + ctx.attr.jvm_flags
         test_jvm_files = [ctx.file.test_jvm_entry_point, ctx.file._test_runtime_resource_policies, test_classes.directory]
-        checkpoint_tools = [ctx.attr.checkpoint_lz4, ctx.attr.checkpoint_tar, ctx.attr.checkpoint_b3sum]
+        checkpoint_tools = [ctx.attr.checkpoint_mksquashfs]
         for tool in checkpoint_tools:
             if tool:
                 runfiles = runfiles.merge(tool[DefaultInfo].default_runfiles)
@@ -575,9 +575,7 @@ def _test_impl(ctx, integration):
                 "%{artifact_paths_file}": artifact_paths_file.short_path,
                 "%{checkpoint}": checkpoint_path,
                 "%{checkpoint_image_helper}": ctx.file._checkpoint_image_helper.short_path,
-                "%{checkpoint_lz4}": ctx.executable.checkpoint_lz4.short_path if ctx.executable.checkpoint_lz4 else "",
-                "%{checkpoint_tar}": ctx.executable.checkpoint_tar.short_path if ctx.executable.checkpoint_tar else "",
-                "%{checkpoint_b3sum}": ctx.executable.checkpoint_b3sum.short_path if ctx.executable.checkpoint_b3sum else "",
+                "%{checkpoint_mksquashfs}": ctx.executable.checkpoint_mksquashfs.short_path if ctx.executable.checkpoint_mksquashfs else "",
                 "%{class_path_file}": cp_file.short_path,
                 "%{dev_services_script}": dev_services_script,
                 "%{fail_fast}": "true" if ctx.attr.fail_fast else "false",
@@ -651,20 +649,10 @@ def _test_attrs(integration = False):
                   "suite's test classes loaded and their applications augmented, and runs this " +
                   "test's classes.",
         ),
-        "checkpoint_lz4": attr.label(
+        "checkpoint_mksquashfs": attr.label(
             executable = True,
             cfg = "exec",
-            doc = "LZ4 CLI with multithreaded compression support, used with -T0 for checkpoints.",
-        ),
-        "checkpoint_tar": attr.label(
-            executable = True,
-            cfg = "exec",
-            doc = "Tar CLI preserving all Warp image files in the compressed checkpoint archive.",
-        ),
-        "checkpoint_b3sum": attr.label(
-            executable = True,
-            cfg = "exec",
-            doc = "BLAKE3 CLI identifying compressed checkpoints for reuse on executor scratch.",
+            doc = "mksquashfs CLI with zstd support, required by the test used for checkpoint capture. Restoring tests mount the image directly and do not need this tool.",
         ),
         "_checkpoint_image_helper": attr.label(default = Label("//quarkus/private:checkpoint_image.sh"), allow_single_file = True),
         "dev_services": attr.label(
@@ -865,7 +853,7 @@ The action runs `test`'s launcher, which runs the suite's classes in one JUnit P
 JVM checkpoints (Warp, -XX:CRaCEngine=warp) on scratch. The launcher compresses the image into the
 action's output directory beside the JVM's runtime directory. Each quarkus_test of the suite but the warm-up
 class's names this as its `checkpoint`: it puts the runtime directory back at its path and
-restores the JVM from an unpacked image on scratch, reusing it by BLAKE3 identity when present.
+restores the JVM directly from a read-only mount of the zstd-compressed SquashFS image.
 Its execution goes on with its classes, in the running application when they share the
 warm-up class's test profile and resources. The action needs root and the kernel's mounts: its
 `exec_properties` must give it a Firecracker VM, as its tests'.""",

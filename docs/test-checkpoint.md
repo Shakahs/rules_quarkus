@@ -7,9 +7,9 @@ augmenting an application for each test profile and test resource, starting the 
 warming the JVM's code. A `quarkus_test_checkpoint` pays it once. A Bazel action runs the suite's
 warm-up class, then checkpoints the JVM with the JDK's Warp engine (CRaC, `-XX:CRaCEngine=warp`)
 while the warm-up class's application is still running. The output is a directory holding the
-image compressed with `lz4 -T0` (`image.tar.lz4`) and the JVM's runtime directory as is.
+image in a zstd-compressed SquashFS filesystem (`image.squashfs`) and the JVM's runtime directory as is.
 Each test that names the checkpoint puts the runtime directory back at its path, restores the JVM
-from an unpacked image on executor scratch, and runs its own class in the running application.
+directly from the mounted compressed input, and runs its own class in the running application.
 
 ## Declaring it
 
@@ -49,11 +49,13 @@ restores that heap): it augments every
 application of the suite, starts the warm-up class's application and writes the image, once for
 every class of the suite.
 
-Warp writes the uncompressed image on the executor's scratch disk. The launcher archives all its
-files with tar and compresses the archive with `lz4 -T0` into the declared output. Only the
+Warp writes the uncompressed image on the executor's scratch disk. The launcher uses upstream
+`mksquashfs -comp zstd` to package its files into the declared output. Only the
 compressed image, runtime directory and services' data need to fit on the action's workspace disk.
-The test rule's `checkpoint_lz4`, `checkpoint_tar` and `checkpoint_b3sum` attributes declare the
-executables and their runfiles; this repository obtains them from `bazel_linux_packages`.
+The capture test's `checkpoint_mksquashfs` attribute declares the executable and its runfiles;
+this repository obtains it from `bazel_linux_packages`. Restoring tests do not need a compression
+tool: the kernel decompresses file blocks as Warp reads or memory-maps them. They do not hash,
+extract or copy the checkpoint image before restoring it.
 
 Choose as the warm-up class a short class that uses the test profile and test resources most of
 the suite's classes use. Those classes then run in the application it started.
@@ -108,8 +110,7 @@ the container CLI the Dev Services need. The launcher:
    exit code, OOM status, stop signal, timestamps and shutdown output, then saves their data.
    Every container must have exited with code zero, without an OOM or runtime error. A failed
    shutdown, including a forced kill after the stop timeout, fails capture before any data is copied.
-6. compresses the image into `image.tar.lz4` using `lz4 -T0` and retains the original image on
-   scratch under the compressed archive's BLAKE3 digest.
+6. writes `image.squashfs` with zstd compression and removes the uncompressed capture from scratch.
 
 The JVM writes its runtime directly into the output directory. Service data is captured after
 the services stop.
@@ -197,8 +198,7 @@ A `quarkus_test` with `checkpoint` set:
    written there reaches the cache. The restored application therefore finds the data it left in
    the checkpoint action. `compose up --wait` returns once a service without a healthcheck runs,
    and the restored application would connect at once, where a starting one waits. The launcher
-   starts Docker and Compose before checkpoint hashing/decompression, concurrently with image
-   preparation and then JVM restoration, and waits for each service's
+   starts Docker and Compose concurrently with checkpoint mounting and JVM restoration, and waits for each service's
    `io.quarkus.devservices.compose.wait_for.logs` line, which a whole line of its log matches,
    as Quarkus does. The matching line is retained with its database timestamp. Only then does it
    signal the restoring JVM through a named pipe and log that the signal was written;
@@ -207,14 +207,12 @@ A `quarkus_test` with `checkpoint` set:
    services' data, nothing written there reaches the cache;
 3. exports its class selection (`QUARKUS_TEST_SELECTION`), reports directory
    (`QUARKUS_TEST_REPORTS_DIR`), `QUARKUS_TEST_FAIL_FAST` and `QUARKUS_TEST_FAIL_IF_NO_TESTS`;
-4. hashes `image.tar.lz4` with BLAKE3 and reuses the unpacked image at
-   `/tmp/rules-quarkus/checkpoints/<digest>` if present. Otherwise it decompresses into a temporary
-   directory on scratch and renames that directory into place only after extraction completes.
-   It logs whether it reused or unpacked the checkpoint. The image remains there after the test
-   for reuse whenever executor scratch survives between actions;
-5. starts the JDK with `-XX:CRaCRestoreFrom=<unpacked image on scratch>`, from which Warp
-   memory-maps `core.img`. The JDK updates `System.getenv()` on restore, so the restored JVM reads
-   the action's environment.
+4. loop-mounts the declared `image.squashfs` input read-only at
+   `/tmp/rules-quarkus/checkpoint-image` without hashing or extracting it;
+5. starts the JDK with `-XX:CRaCRestoreFrom=/tmp/rules-quarkus/checkpoint-image`, from which Warp
+   memory-maps `core.img`. The kernel transparently decompresses file pages on access and caches
+   them in its page cache. The checkpoint mount remains available until the JVM exits. The JDK
+   updates `System.getenv()` on restore, so the restored JVM reads the action's environment.
 
 `TestJvmEntryPoint` registers `DevServiceRestoreReadiness` with the global CRaC context before
 starting Quarkus or its test resources. CRaC invokes `afterRestore` in registration order, so this
@@ -222,7 +220,7 @@ hook waits for the launcher's readiness signal before Quarkus's HTTP server and 
 application restore callbacks resume. It logs when the wait starts and its elapsed milliseconds
 when readiness arrives. This measures the remaining readiness delay after the JVM has restored,
 while Docker startup and database startup have run concurrently with image
-preparation and restoration.
+mounting and restoration.
 The pipe is created afresh in each test action; no pipe descriptor is checkpointed or inherited
 by the restoring JVM. The launcher retains the pipe until JVM exit, so an early readiness signal
 is kept for a JVM still restoring. A service startup failure terminates the waiting JVM.
@@ -250,10 +248,11 @@ run.
 The JVM writes the JUnit XML, prints the summary, and exits with the selected classes' result.
 The launcher waits for that process to exit, then cleanly stops SQL Server and MySQL using the
 same shutdown verification as checkpoint capture, and stops the remaining Compose containers.
-Only then does it unmount the runtime and runfiles. Running containers must not retain workspace
+After the JVM exits it unmounts the checkpoint image; after container shutdown it unmounts the
+runtime and runfiles. Running containers must not retain workspace
 bind mounts: BuildBuddy refuses to recycle a VM while its workspace device remains busy.
-Docker, the downloaded images, and BLAKE3-identified unpacked checkpoints remain on scratch for
-the next action. Teardown failure fails the action.
+The launcher stops Docker and containerd and unmounts their prepared input filesystems too.
+No extracted checkpoint cache is retained. Teardown failure fails the action.
 Nothing the action writes reaches its inputs.
 
 A `quarkus_test` without a checkpoint starts the same JVM directly (`TestJvmEntryPoint run`).
