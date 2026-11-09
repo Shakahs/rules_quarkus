@@ -3,6 +3,7 @@
 set -euo pipefail
 export PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
 runtime_directory=/run/quarkus-input-container-runtime
+image_directory=/var/lib/quarkus-container-images
 log_runtime_phase() {
   echo "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ) $*"
 }
@@ -20,21 +21,28 @@ if [ "$1" = stop ]; then
     fi
   done
   umount /var/lib/containerd
-  log_runtime_phase 'Containerd input store unmounted'
+  umount "$image_directory"
+  log_runtime_phase 'Containerd metadata and compressed image inputs unmounted'
   exit 0
 fi
 
 container_store=$(realpath -e "$2")
+container_metadata=$(realpath -e "$3")
 if mountpoint -q /var/lib/containerd; then
   store_device=$(findmnt --noheadings --output SOURCE --target /var/lib/containerd)
+  test "$(cat "/sys/class/block/${store_device##*/}/loop/backing_file")" = "$container_metadata"
+  store_device=$(findmnt --noheadings --output SOURCE --target "$image_directory")
   test "$(cat "/sys/class/block/${store_device##*/}/loop/backing_file")" = "$container_store"
+  test "$(findmnt --noheadings --output FSTYPE --target "$image_directory")" = squashfs
   test "$(docker info --format '{{.Driver}}')" = overlayfs
   log_runtime_phase 'Docker runtime already running from the mounted Bazel input store'
   exit 0
 fi
-mkdir -p "$runtime_directory" /var/lib/containerd /var/log/quarkus-container-runtime
-mount -o loop "$container_store" /var/lib/containerd
-log_runtime_phase "Prepared containerd filesystem mounted directly: $container_store -> /var/lib/containerd"
+mkdir -p "$runtime_directory" /var/lib/containerd "$image_directory" /var/log/quarkus-container-runtime
+mount -t squashfs -o loop,ro "$container_store" "$image_directory"
+mount -t ext4 -o loop "$container_metadata" /var/lib/containerd
+log_runtime_phase "Compressed image filesystem mounted directly: $container_store -> $image_directory (SquashFS/zstd)"
+log_runtime_phase "Writable containerd metadata mounted directly: $container_metadata -> /var/lib/containerd"
 cat >"$runtime_directory/containerd.toml" <<'EOF'
 version = 3
 root = "/var/lib/containerd"
@@ -46,10 +54,16 @@ EOF
 cat >"$runtime_directory/docker.json" <<'EOF'
 {
   "containerd": "/run/containerd/containerd.sock",
+  "experimental": true,
   "features": {"containerd-snapshotter": true},
   "storage-driver": "overlayfs"
 }
 EOF
+# Optional declared gVisor runtime, whose sidecars remain beside its binary in runfiles.
+docker_runtime_arguments=()
+if [ -n "${4:-}" ]; then
+  docker_runtime_arguments+=(--add-runtime "runsc=$(realpath -e "$4")")
+fi
 # Retained daemons must not hold the action's working directory open during workspace release.
 cd /
 setsid nohup containerd --config "$runtime_directory/containerd.toml" \
@@ -63,7 +77,7 @@ until ctr --address /run/containerd/containerd.sock version >/dev/null 2>&1; do
   fi
   sleep 0.2
 done
-setsid nohup dockerd --config-file "$runtime_directory/docker.json" \
+setsid nohup dockerd --config-file "$runtime_directory/docker.json" "${docker_runtime_arguments[@]}" \
   </dev/null >/var/log/quarkus-container-runtime/docker.log 2>&1 &
 echo $! >"$runtime_directory/docker.pid"
 until [ "$(docker info --format '{{.Driver}}' 2>/dev/null || true)" = overlayfs ]; do

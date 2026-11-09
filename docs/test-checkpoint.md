@@ -286,16 +286,24 @@ restoring VM at the address the application recorded.
 
 ## Fixed paths
 
-`quarkus_dev_services.container_store` can name a Bazel-prepared containerd filesystem image. The
-launcher loop-mounts it directly from the action's inputs at `/var/lib/containerd`, starts
-containerd with its overlayfs snapshotter and starts Docker against that store. Rules_img
-prepares the images independently with zstd layers; the store action registers and unpacks them.
-Containerd uses the prepared input snapshots directly during tests.
+`quarkus_dev_services.container_store` can name a Bazel-prepared zstd-compressed SquashFS image.
+The launcher loop-mounts it read-only from the action's inputs at
+`/var/lib/quarkus-container-images`. The guest kernel transparently decompresses file blocks
+when containers read them. `container_store_metadata` supplies the corresponding ext4 image,
+mounted directly at `/var/lib/containerd`, holding containerd's databases and writable container
+snapshots. Its committed snapshots' `fs` directories are symlinks into the SquashFS mount.
+Containerd's standard overlayfs snapshotter follows these lower-directory paths while creating
+upper and work directories on ext4. Linux does not allow an OverlayFS upper directory to reside
+on another OverlayFS filesystem.
+Rules_img prepares the images independently with zstd layers; the store action registers and
+unpacks them once, then upstream `mksquashfs` writes the compressed filesystem as a declared
+output. Containerd reads it directly during tests without unpacking it.
 Preparation prunes the compressed layer blobs with containerd's native synchronous garbage
 collection, so the test inputs retain only the snapshots and image metadata.
-The filesystem preserves snapshot symlinks, ownership, modes and extended attributes that a
-Bazel directory output cannot transport. Rules_img writes it in a normal remote action after
-the Firecracker preparation action closes containerd and archives the store from scratch.
+The filesystems preserve snapshot symlinks, ownership, modes and extended attributes that a
+Bazel directory output cannot transport. Rules_img writes the metadata ext4 image in a normal
+remote action after the Firecracker preparation action closes containerd and archives its
+metadata, without including the compressed snapshots a second time.
 Compose starts with `--pull never`; tests using this store do not contact ECR or copy compressed
 image layers. Shutdown stops the containers and both daemons before releasing the store mount,
 so it does not prevent VM recycling.

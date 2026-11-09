@@ -14,6 +14,7 @@ DEV_SERVICES_COMPOSE_PROJECT=%{compose_project}
 DEV_SERVICES_COMPOSE_PROJECT_IMAGES=(%{compose_project_images})
 DEV_SERVICES_DOCKER_RUNTIME=%{docker_runtime}
 DEV_SERVICES_CONTAINER_STORE=%{container_store}
+DEV_SERVICES_CONTAINER_STORE_METADATA=%{container_store_metadata}
 # The services whose data a test checkpoint writes into its output and a test restoring it starts
 # from, and the Compose files mounting declared prebaked inputs or checkpoint inputs directly.
 CHECKPOINTED_SERVICES=(%{checkpointed_services})
@@ -59,7 +60,8 @@ export_dev_service_variables() {
 # the action inputs and opened by containerd's standard overlayfs snapshotter.
 start_dev_services_container_runtime() {
   if [ -n "$DEV_SERVICES_CONTAINER_STORE" ]; then
-    "$RUNFILES_DIR/$DEV_SERVICES_DOCKER_RUNTIME" start "$RUNFILES_DIR/$DEV_SERVICES_CONTAINER_STORE"
+    "$RUNFILES_DIR/$DEV_SERVICES_DOCKER_RUNTIME" start \
+      "$RUNFILES_DIR/$DEV_SERVICES_CONTAINER_STORE" "$RUNFILES_DIR/$DEV_SERVICES_CONTAINER_STORE_METADATA"
     return
   fi
   local driver

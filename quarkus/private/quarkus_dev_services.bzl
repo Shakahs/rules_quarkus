@@ -105,7 +105,10 @@ def _quarkus_dev_services_impl(ctx):
 
     container_store_files = ctx.files.container_store
     if container_store_files and (len(container_store_files) != 1 or container_store_files[0].is_directory):
-        fail("container_store must provide one prepared containerd filesystem image")
+        fail("container_store must provide one prepared SquashFS image")
+    container_store_metadata_files = ctx.files.container_store_metadata
+    if bool(container_store_files) != bool(container_store_metadata_files):
+        fail("container_store and container_store_metadata must be provided together")
     docker_runtime = (ctx.attr._input_docker_runtime if container_store_files else ctx.attr._docker_runtime)[DefaultInfo]
     script = ctx.actions.declare_file(ctx.label.name + ".sh")
     ctx.actions.expand_template(
@@ -123,13 +126,14 @@ def _quarkus_dev_services_impl(ctx):
             "%{compose_project_images}": _shell_words(ctx.attr.compose_project_images),
             "%{docker_runtime}": _shell_words([_runfile_path(ctx, docker_runtime.files_to_run.executable)]),
             "%{container_store}": _shell_words([_runfile_path(ctx, container_store_files[0]) if container_store_files else ""]),
+            "%{container_store_metadata}": _shell_words([_runfile_path(ctx, ctx.file.container_store_metadata) if ctx.file.container_store_metadata else ""]),
             "%{image_digests}": _shell_words([_runfile_path(ctx, digest) for digest in image_digests]),
             "%{image_repository}": _shell_words([ctx.attr.image_repository]),
             "%{image_variables}": _shell_words(image_variables),
         },
     )
     runfiles = ctx.runfiles(
-        files = [script, checkpointed_service_data_compose_file, prebaked_service_data_compose_file, docker_runtime.files_to_run.executable] + container_store_files + prebaked_directories + image_digests + ([ctx.file.compose_file] if ctx.file.compose_file else []),
+        files = [script, checkpointed_service_data_compose_file, prebaked_service_data_compose_file, docker_runtime.files_to_run.executable] + container_store_files + container_store_metadata_files + prebaked_directories + image_digests + ([ctx.file.compose_file] if ctx.file.compose_file else []),
     ).merge_all([docker_runtime.default_runfiles] + [target[DefaultInfo].default_runfiles for target in image_targets])
     return [
         DefaultInfo(files = depset([script]), runfiles = runfiles),
@@ -155,7 +159,11 @@ quarkus_app's dev target names it as its `dev_services`.""",
             doc = "The repository prefix naming each image by its digest in the container runtime.",
         ),
         "container_store": attr.label(
-            doc = "A Bazel-prepared ext4 filesystem containing containerd's unpacked overlayfs snapshots, mounted directly from workspace inputs at /var/lib/containerd.",
+            doc = "A Bazel-prepared zstd-compressed SquashFS image containing immutable containerd snapshots, mounted read-only from workspace inputs at /var/lib/quarkus-container-images.",
+        ),
+        "container_store_metadata": attr.label(
+            allow_single_file = True,
+            doc = "The prepared ext4 containerd metadata filesystem, with committed snapshot fs symlinks into container_store. Mounted from workspace inputs at /var/lib/containerd for metadata and writable container layers.",
         ),
         "compose_file": attr.label(
             allow_single_file = True,
