@@ -26,7 +26,8 @@ import picocli.CommandLine.Command;
       CodeGenerationCommand.class,
       DiscoverExtensionsCommand.class,
       EnrichExtensionCommand.class,
-      TestRuntimeCommand.class
+      TestRuntimeCommand.class,
+      ResidentTestRuntimeCommand.class
     })
 public final class QuarkifierCommand implements Runnable {
 

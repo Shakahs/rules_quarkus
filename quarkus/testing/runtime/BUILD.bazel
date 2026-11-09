@@ -1,3 +1,23 @@
+load("@rules_java//java:java_single_jar.bzl", "java_single_jar")
+
+exports_files([
+    "GuestTestWorker.java",
+    "JUnitXmlTestReport.java",
+    "QuarkusTestModeRuntime.java",
+    "TestModeRuntimeWorker.java",
+])
+
+java_single_jar(
+    name = "worker_support",
+    testonly = True,
+    deps = [
+        "@bazel_worker_java//:worker_protocol_java_proto",
+        "@bazel_worker_java//src/main/java/com/google/devtools/build/lib/worker:work_request_handlers",
+        "@maven_test_worker//:com_github_stefanbirkner_system_lambda",
+    ],
+    visibility = ["//visibility:public"],
+)
+
 filegroup(
     name = "test_jvm_entry_point_sources",
     srcs = [

@@ -60,6 +60,17 @@ export_dev_service_variables() {
 # the action inputs and opened by containerd's standard overlayfs snapshotter.
 start_dev_services_container_runtime() {
   if [ -n "$DEV_SERVICES_CONTAINER_STORE" ]; then
+    if [ -n "${RETAINED_DEV_SERVICES_DIR:-}" ]; then
+      local store="$RETAINED_DEV_SERVICES_DIR/images.squashfs"
+      local metadata="$RETAINED_DEV_SERVICES_DIR/metadata.ext4"
+      if [ ! -f "$store" ]; then
+        cp --reflink=auto --sparse=always "$RUNFILES_DIR/$DEV_SERVICES_CONTAINER_STORE" "$store"
+        cp --reflink=auto --sparse=always "$RUNFILES_DIR/$DEV_SERVICES_CONTAINER_STORE_METADATA" "$metadata"
+        log_dev_services_phase "compressed container store retained outside the action workspace"
+      fi
+      "$RUNFILES_DIR/$DEV_SERVICES_DOCKER_RUNTIME" start "$store" "$metadata"
+      return
+    fi
     "$RUNFILES_DIR/$DEV_SERVICES_DOCKER_RUNTIME" start \
       "$RUNFILES_DIR/$DEV_SERVICES_CONTAINER_STORE" "$RUNFILES_DIR/$DEV_SERVICES_CONTAINER_STORE_METADATA"
     return
@@ -87,15 +98,21 @@ release_dev_services_container_runtime() {
 }
 
 # Starts the Docker runtime, exports the image variables and starts the Compose project, returning
-# once every service is running (`up --wait`). The launcher stops the project's containers after
-# the test JVM exits, releasing their workspace bind mounts before the executor recycles the VM.
+# once every service is running (`up --wait`). Standalone launchers stop the project's containers
+# after the test JVM exits. Resident launchers retain the services outside the action workspace.
 #
 # Arguments, for the test checkpoint action and a test restoring its checkpoint: `checkpoint` and
 # the checkpoint's directory of service data in the action's output, which receives the data
 # after the checkpointed services stop, or `restore` and that directory in the action's inputs.
+# `retained` stages the prebaked inputs once outside the workspace and reuses running services.
 # Other starts bind-mount the prebaked inputs. A restoring test also waits for readiness.
 start_dev_services() {
   local checkpoint_mode="${1:-}" checkpointed_service_data="${2:-}"
+  if [ "$checkpoint_mode" = retained ]; then
+    export_dev_service_variables
+    RETAINED_DEV_SERVICES_DIR="/var/lib/quarkus-retained-services/$RULES_QUARKUS_COMPOSE_PROJECT"
+    mkdir -p "$RETAINED_DEV_SERVICES_DIR"
+  fi
   start_dev_services_container_runtime
   export_dev_service_variables
   if [ -z "$DEV_SERVICES_COMPOSE_FILE" ]; then
@@ -111,11 +128,31 @@ start_dev_services() {
     DEV_SERVICES_COMPOSE_ARGUMENTS+=(--profile "$profile")
   done
   if [ "${#CHECKPOINTED_SERVICES[@]}" -gt 0 ]; then
-    mount_checkpointed_service_data "$checkpoint_mode" "$checkpointed_service_data"
+    if [ "$checkpoint_mode" = retained ]; then
+      local index service directory
+      for index in "${!PREBAKED_SERVICES[@]}"; do
+        service="${PREBAKED_SERVICES[$index]}"
+        directory="$RETAINED_DEV_SERVICES_DIR/$service"
+        if [ ! -d "$directory" ]; then
+          mkdir -p "$directory"
+          cp -a "$RUNFILES_DIR/${PREBAKED_SERVICE_DIRECTORIES[$index]}/." "$directory/"
+        fi
+        export "RULES_QUARKUS_PREBAKED_SERVICE_DATA_$index=$directory"
+      done
+      DEV_SERVICES_COMPOSE_ARGUMENTS+=(--file "$RUNFILES_DIR/$PREBAKED_SERVICE_DATA_COMPOSE_FILE")
+    else
+      mount_checkpointed_service_data "$checkpoint_mode" "$checkpointed_service_data"
+    fi
   fi
   log_dev_services_phase "Compose project starting: $RULES_QUARKUS_COMPOSE_PROJECT"
   docker compose "${DEV_SERVICES_COMPOSE_ARGUMENTS[@]}" up --detach --wait "${pull_arguments[@]}" </dev/null
   log_dev_services_phase "Compose project running: $RULES_QUARKUS_COMPOSE_PROJECT"
+  if [ "$checkpoint_mode" = retained ]; then
+    local container
+    for container in $(docker compose "${DEV_SERVICES_COMPOSE_ARGUMENTS[@]}" ps --quiet </dev/null); do
+      docker inspect --format 'retained service: {{index .Config.Labels "com.docker.compose.service"}} container={{.Id}} started_at={{.State.StartedAt}}' "$container"
+    done
+  fi
   if [ "$checkpoint_mode" = restore ]; then
     await_dev_service_readiness_logs
   fi

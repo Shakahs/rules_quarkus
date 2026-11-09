@@ -14,6 +14,7 @@ import io.quarkus.bootstrap.app.QuarkusBootstrap;
 import io.quarkus.bootstrap.model.ApplicationModel;
 import io.quarkus.deployment.dev.DevModeContext;
 import io.quarkus.deployment.dev.DevModeMain;
+import io.quarkus.deployment.dev.IsolatedTestModeMain;
 import io.quarkus.maven.dependency.ResolvedDependency;
 import io.quarkus.paths.PathList;
 import com.clementguillot.quarkifier.file.VirtualThreadFileOperations;
@@ -598,6 +599,26 @@ public final class DevModeLauncher {
         .forEach((k, v) -> context.getBuildSystemProperties().put((String) k, (String) v));
 
     addModules(context, appModel, tests, projectRoot, config.appName());
+    return context;
+  }
+
+  /** Builds upstream Quarkus test mode over the resident session's test directories. */
+  static DevModeContext buildTestModeContext(
+      String appName,
+      Path projectRoot,
+      Map<String, String> buildProperties,
+      ApplicationModel testModel,
+      ContinuousTests tests) {
+    var context = new DevModeContext();
+    context.setAbortOnFailedStart(true);
+    context.setLocalProjectDiscovery(false);
+    context.setMode(QuarkusBootstrap.Mode.CONTINUOUS_TEST);
+    context.setAlternateEntryPoint(IsolatedTestModeMain.class.getName());
+    context.setBaseName(appName);
+    context.setArgs(new String[0]);
+    context.setProjectDir(projectRoot.toAbsolutePath().toFile());
+    context.getBuildSystemProperties().putAll(buildProperties);
+    addModules(context, testModel, tests, projectRoot, appName);
     return context;
   }
 

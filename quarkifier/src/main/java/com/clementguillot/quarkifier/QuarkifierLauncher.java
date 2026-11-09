@@ -1,7 +1,12 @@
 package com.clementguillot.quarkifier;
 
+import com.google.devtools.build.lib.worker.ProtoWorkerMessageProcessor;
+import com.google.devtools.build.lib.worker.WorkRequestHandler.WorkRequestCallback;
+import com.google.devtools.build.lib.worker.WorkRequestHandler.WorkRequestHandlerBuilder;
 import io.quarkus.bootstrap.logging.InitialConfigurator;
 import io.quarkus.bootstrap.logging.QuarkusDelayedHandler;
+import java.io.IOException;
+import java.util.Arrays;
 import java.util.logging.Handler;
 import java.util.logging.Logger;
 
@@ -18,8 +23,24 @@ public final class QuarkifierLauncher {
 
   private QuarkifierLauncher() {}
 
-  public static void main(String... args) {
+  public static void main(String... args) throws IOException {
     System.setProperty(JUL_MANAGER_PROPERTY, JBOSS_LOG_MANAGER);
+    if (Arrays.asList(args).contains("--persistent_worker")) {
+      // Standard output carries the worker protocol's responses: no console handler writes there.
+      try (var handler = new WorkRequestHandlerBuilder(new WorkRequestCallback((request, writer) -> {
+        writer.printf("Quarkifier worker request: %d arguments, %d input digests%n",
+            request.getArgumentsCount(), request.getInputsCount());
+        var command = QuarkifierCommand.createCommandLine();
+        AssembleModelCommand assembler = command.getSubcommands().get("assemble-model").getCommand();
+        assembler.setInputDigests(request.getInputsList());
+        command.setOut(writer);
+        command.setErr(writer);
+        return command.execute(request.getArgumentsList().toArray(String[]::new));
+      }), System.err, new ProtoWorkerMessageProcessor(System.in, System.out)).build()) {
+        handler.processRequests();
+      }
+      return;
+    }
     activateConsoleLogging();
     int exitCode = QuarkifierCommand.createCommandLine().execute(args);
     System.exit(exitCode);

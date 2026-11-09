@@ -15,6 +15,7 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -270,6 +271,125 @@ public final class DevSession {
         .flatMap(sourceSet -> sourceSet.outputDirectories().stream())
         .toList();
   }
+
+  /**
+   * {@code testModel} with its application's test sources reduced to the output directories that
+   * hold one of {@code testClasses}.
+   *
+   * <p>A model whose test sources are every test target of a suite ({@code
+   * quarkus_test.test_application}) gives each target the suite's one module structure, but Quarkus's
+   * test discovery loads every {@code @QuarkusTest} class of the test classes it is given, and
+   * augments an application for each test profile among them, before it applies the run's class
+   * selection ({@code JunitTestRunner.discoverTestClasses}, {@code FacadeClassLoader}). A test
+   * action runs its own classes only, so its session's test classes are the test targets that hold
+   * them. The structure stays the suite's: {@link ResidentTestRuntimeSession#structureIdentity} names the
+   * test classes once, however many test targets they come from.
+   *
+   * @param testModel the action's TEST model
+   * @param testClasses the fully qualified names of the classes the action runs
+   * @param artifactPaths each model artifact path to the file holding it here
+   * @throws IOException if a test output directory cannot be resolved, or no test target holds one
+   *     of {@code testClasses}
+   */
+  public static BazelApplicationModel selectTestClassOutputs(
+      BazelApplicationModel testModel,
+      Collection<String> testClasses,
+      Map<String, Path> artifactPaths)
+      throws IOException {
+    // Each test target's class file of each selected class is looked for on a virtual thread of
+    // its own.
+    var candidates = new ArrayList<TestClassFile>();
+    for (String output : testOutputDirectories(testModel)) {
+      Path classes = artifactPaths.getOrDefault(output, Path.of(output));
+      for (String testClass : testClasses) {
+        candidates.add(
+            new TestClassFile(
+                output, testClass, classes.resolve(testClass.replace('.', '/') + ".class")));
+      }
+    }
+    Set<TestClassFile> heldClassFiles = ConcurrentHashMap.newKeySet();
+    VirtualThreadFileOperations.applyToEachFile(
+        candidates,
+        candidate -> {
+          if (Files.isRegularFile(candidate.file())) {
+            heldClassFiles.add(candidate);
+          }
+        });
+    Set<String> unheldClasses = new LinkedHashSet<>(testClasses);
+    Set<String> holdingOutputs = new HashSet<>();
+    for (TestClassFile held : heldClassFiles) {
+      unheldClasses.remove(held.testClass());
+      holdingOutputs.add(held.output());
+    }
+    if (!unheldClasses.isEmpty()) {
+      throw new IOException(
+          "No test target of the application's test sources holds the selected test classes "
+              + unheldClasses);
+    }
+    return withTestClassOutputs(testModel, holdingOutputs);
+  }
+
+  /**
+   * {@code testModel} with its application's test sources reduced to {@code testClassOutputs}, the
+   * output directories {@link #selectTestClassOutputs} selected.
+   *
+   * @param testModel the action's TEST model
+   * @param testClassOutputs the model paths of the selected test targets' output directories
+   */
+  public static BazelApplicationModel withTestClassOutputs(
+      BazelApplicationModel testModel, Collection<String> testClassOutputs) {
+    String workspaceId = applicationWorkspaceModuleId(testModel);
+    Set<String> holdingOutputs = Set.copyOf(testClassOutputs);
+    var workspaceModules = new ArrayList<BazelApplicationModel.WorkspaceModule>();
+    for (BazelApplicationModel.WorkspaceModule module : testModel.workspaceModules()) {
+      if (!module.id().equals(workspaceId)) {
+        workspaceModules.add(module);
+        continue;
+      }
+      var sourceSets = new ArrayList<BazelApplicationModel.SourceSet>();
+      for (BazelApplicationModel.SourceSet sourceSet : module.sourceSets()) {
+        if (!TEST_SOURCES.equals(sourceSet.classifier())) {
+          sourceSets.add(sourceSet);
+          continue;
+        }
+        List<String> selectedOutputs =
+            sourceSet.outputDirectories().stream().filter(holdingOutputs::contains).toList();
+        sourceSets.add(
+            new BazelApplicationModel.SourceSet(
+                sourceSet.classifier(),
+                sourceSet.sourceDirectories(),
+                sourceSet.resourceDirectories(),
+                selectedOutputs,
+                sourceSet.generatedSourceDirectories(),
+                sourceSet.generatedResourceDirectories()));
+      }
+      workspaceModules.add(
+          new BazelApplicationModel.WorkspaceModule(
+              module.id(),
+              module.bazelLabel(),
+              module.moduleDir(),
+              module.buildDir(),
+              module.buildFile(),
+              sourceSets,
+              module.directDependencyIds(),
+              module.dependencyConstraints(),
+              module.testClasspathExclusions(),
+              module.additionalTestClasspathElements(),
+              module.parentId()));
+    }
+    return new BazelApplicationModel(
+        testModel.schemaVersion(),
+        testModel.producer(),
+        testModel.quarkusVersion(),
+        testModel.mode(),
+        testModel.applicationId(),
+        testModel.nodes(),
+        workspaceModules,
+        testModel.platform());
+  }
+
+  /** Where test target {@code output} would hold the class file of {@code testClass}. */
+  private record TestClassFile(String output, String testClass, Path file) {}
 
   /** The workspace module of {@code testModel}'s application. */
   private static String applicationWorkspaceModuleId(BazelApplicationModel testModel) {

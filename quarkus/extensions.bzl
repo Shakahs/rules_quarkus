@@ -417,7 +417,43 @@ def _write_test_jvm_entry_point_build(rctx):
     rctx.file("testing/BUILD.bazel", content = """\
 load("@rules_java//java:java_library.bzl", "java_library")
 load("@rules_java//java:java_single_jar.bzl", "java_single_jar")
+load("@rules_java//java:java_import.bzl", "java_import")
 package(default_visibility = ["//visibility:public"])
+java_import(
+    name = "worker_support",
+    testonly = True,
+    jars = ["@com_clementguillot_rules_quarkus//quarkus/testing/runtime:worker_support"],
+)
+# The runtime's JVM runs the worker beside the core deployment closure, which provides these
+# Quarkus APIs; the worker jar must not carry a second copy of them.
+java_library(
+    name = "quarkus_test_mode_api",
+    neverlink = True,
+    exports = ["//deployment:core"],
+)
+java_library(
+    name = "guest_test_worker_classes",
+    testonly = True,
+    srcs = [
+        "@com_clementguillot_rules_quarkus//quarkus/testing/runtime:GuestTestWorker.java",
+        "@com_clementguillot_rules_quarkus//quarkus/testing/runtime:JUnitXmlTestReport.java",
+        "@com_clementguillot_rules_quarkus//quarkus/testing/runtime:QuarkusTestModeRuntime.java",
+        "@com_clementguillot_rules_quarkus//quarkus/testing/runtime:TestModeRuntimeWorker.java",
+        "@com_clementguillot_rules_quarkus//quarkifier:src/main/java/com/clementguillot/quarkifier/file/VirtualThreadFileOperations.java",
+    ],
+    # VirtualThreadFileOperations uses StructuredTaskScope, a preview API in Java 27; the runtime's
+    # JVM and the launcher's worker JVMs enable preview features.
+    javacopts = ["--enable-preview"],
+    deps = [
+        ":quarkus_test_mode_api",
+        ":worker_support",
+    ],
+)
+java_single_jar(
+    name = "guest_test_worker",
+    testonly = True,
+    deps = [":guest_test_worker_classes"],
+)
 # The test JVM runs the entry point on the test's class path, which provides the JUnit Platform
 # launcher and reporting and JUnit Jupiter (the test infrastructure) and the CRaC API
 # (quarkus-core's); the entry point's jar must not carry a second copy of them.
@@ -824,12 +860,25 @@ def quarkus_test(name, srcs = None, deps = None, test_packages = None, test_clas
     )
 
     prepared.kwargs["test_jvm_entry_point"] = "@rules_quarkus//testing:test_jvm_entry_point"
+    prepared.kwargs["guest_test_worker"] = "@rules_quarkus//testing:guest_test_worker"
+    prepared.kwargs["core_deployment_deps"] = _CORE_DEPLOYMENT_DEPS
+    prepared.kwargs.setdefault("reuse_runtime", False)
     execution_properties = dict(prepared.kwargs.get("exec_properties", {{}}))
     # The test JVM mounts its runfiles and runtime directory at fixed paths and runs the Dev
     # Services' containers: a Firecracker VM, as root.
     execution_properties.setdefault("test.workload-isolation-type", "firecracker")
     execution_properties.setdefault("test.EstimatedFreeDiskBytes", "20GB")
     execution_properties["test.enable-vfs"] = "false"
+    if prepared.kwargs["reuse_runtime"]:
+        execution_properties.setdefault("test.recycle-runner", "true")
+        execution_properties.setdefault("test.allow-remote-snapshots", "true")
+        execution_properties.setdefault("test.preserve-workspace", "true")
+        execution_properties.setdefault("test.remote-snapshot-save-policy", "always")
+        execution_properties.setdefault("test.snapshot-read-policy", "newest")
+        execution_properties.setdefault("test.runner-recycling-max-wait", "5s")
+        execution_properties["model_assembly.preserve-workspace"] = "true"
+        execution_properties["model_assembly.clean-workspace-inputs"] = "*"
+        execution_properties["model_assembly.enable-vfs"] = "false"
     prepared.kwargs["exec_properties"] = execution_properties
     _quarkus_test(
         name = name,

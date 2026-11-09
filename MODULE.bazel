@@ -70,9 +70,23 @@ bazel_dep(name = "rules_jvm_external", version = "6.10")
 
 # The worker protocol, for the incremental Scala.js module tool (//scalajs).
 bazel_dep(name = "bazel_worker_java", version = "0.0.11")
+bazel_dep(name = "protobuf", version = "33.4")
+bazel_dep(name = "bazel_remote_apis", version = "")
+bazel_dep(name = "grpc", version = "1.80.0")
+git_override(
+    module_name = "bazel_remote_apis",
+    remote = "https://github.com/bazelbuild/remote-apis.git",
+    commit = "c2c07e3d718d3d490a4958344d9c3e47de0bfaf3",
+)
 
 # Quarkus 3.39 dependencies
 maven = use_extension("@rules_jvm_external//:extensions.bzl", "maven")
+maven.install(
+    name = "maven_test_worker",
+    artifacts = ["com.github.stefanbirkner:system-lambda:1.2.1"],
+    fetch_sources = True,
+)
+use_repo(maven, "maven_test_worker")
 maven.install(
     name = "maven_3_39",
     artifacts = [

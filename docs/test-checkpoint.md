@@ -112,6 +112,19 @@ the container CLI the Dev Services need. The launcher:
    shutdown, including a forced kill after the stop timeout, fails capture before any data is copied.
 6. writes `image.squashfs` with LZ4 compression and removes the uncompressed capture from scratch.
 
+The suite's `augmentation_inputs` output group holds its JARs, canonical application class
+directories, merged test classes, Quarkifier and test entry point in one LZ4 SquashFS. The suite's
+checkpoint test builds it with the declared `augmentation_mksquashfs` executable; the other tests
+name that same image through `augmentation_inputs`. These packed files are not also declared as
+individual test runfiles. The JDK, test data and small model/path manifests remain ordinary inputs.
+
+The launcher mounts the image read-only at `/tmp/rules-quarkus/augmentation-inputs` before preparing
+or restoring the JVM. `TestRuntimeSession` uses its existing artifact-path and classpath mapping to
+read from that mount. The kernel decompresses reads in place; tests neither extract nor hash the
+image. The model, project and generated augmentation files remain writable in the separate runtime
+directory. The mount stays available until the JVM exits, including checkpoint restoration, and
+is unmounted before the executor recycles the VM.
+
 The JVM writes its runtime directly into the output directory. Service data is captured after
 the services stop.
 
