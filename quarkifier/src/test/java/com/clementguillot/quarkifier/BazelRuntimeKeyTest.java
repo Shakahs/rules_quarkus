@@ -68,6 +68,22 @@ class BazelRuntimeKeyTest {
   }
 
   @Test
+  void listThePathOfEveryFileBelowAModuleAndNoOther() {
+    var files = BazelRuntimeKey.moduleFiles(
+        List.of(
+            input("bazel-out/bin/web.quarkus-classes/META-INF/resources/_static/app-B.js", "b"),
+            input("bazel-out/bin/web.quarkus-classes-other/my/Other.class", "other-digest"),
+            input("bazel-out/bin/web.quarkus-classes/META-INF/resources/_static/app-A.js", "a"),
+            input("external/maven/library.jar", "library-digest")),
+        List.of("bazel-out/bin/web.quarkus-classes"));
+    assertEquals(
+        List.of(
+            "bazel-out/bin/web.quarkus-classes/META-INF/resources/_static/app-A.js",
+            "bazel-out/bin/web.quarkus-classes/META-INF/resources/_static/app-B.js"),
+        files);
+  }
+
+  @Test
   void listTheRunfilesPathAndDigestOfEveryStagedFile() throws IOException {
     var digests = BazelRuntimeKey.stagedFileDigests(
         List.of(

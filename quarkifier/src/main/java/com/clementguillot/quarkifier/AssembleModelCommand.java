@@ -524,9 +524,15 @@ public final class AssembleModelCommand implements Callable<Integer> {
           () -> {
             List<DevModuleDeclaration> modules =
                 DevSession.sessionModuleDeclarations(sessionModel, sessionModel);
+            List<String> reloadableDependencyFiles =
+                BazelRuntimeKey.moduleFiles(
+                    inputDigests, DevSession.reloadableDependencyPaths(sessionModel));
             new TestSessionPlan(
                     ResidentTestRuntimeSession.structureIdentity(
-                        sessionModel, modules, String.join("\n", stagedFileDigests)),
+                        sessionModel,
+                        modules,
+                        String.join("\n", stagedFileDigests),
+                        String.join("\n", reloadableDependencyFiles)),
                     modules)
                 .write(testSessionPlanOutput);
             return null;

@@ -633,15 +633,26 @@ public final class ResidentTestRuntimeSession {
    * data are no model artifact. So the staged files' digests are part of the identity too, and a
    * change to one of them starts a new session.
    *
+   * <p>A session's model lists each reloadable workspace dependency's files once, and its class
+   * loaders find only those ({@link DevSession#reloadableDependencyPaths}). So the names of those
+   * modules' files are part of the identity too: a build that adds or removes one, a frontend
+   * bundle named by its content's hash say, starts a new session, while one that only changes
+   * their contents switches the running session to its generation.
+   *
    * <p>Model assembly computes the identity into the action's session plan ({@link
    * TestSessionPlan}).
    *
    * @param model the session's TEST model
    * @param modules the session's dev modules ({@link DevSession#sessionModuleDeclarations})
    * @param stagedFileDigests the runfiles path and digest of every staged file, one per line
+   * @param reloadableDependencyFiles the path of every file in the model's reloadable workspace
+   *     dependencies, one per line
    */
   public static String structureIdentity(
-      BazelApplicationModel model, List<DevModuleDeclaration> modules, String stagedFileDigests) {
+      BazelApplicationModel model,
+      List<DevModuleDeclaration> modules,
+      String stagedFileDigests,
+      String reloadableDependencyFiles) {
     Map<String, String> names = new LinkedHashMap<>();
     for (DevModuleDeclaration module : modules) {
       names.put(module.modelPath(), "@module/" + module.name());
@@ -695,6 +706,8 @@ public final class ResidentTestRuntimeSession {
       digest.update(canonical.getBytes(StandardCharsets.UTF_8));
       digest.update((byte) 0);
       digest.update(stagedFileDigests.getBytes(StandardCharsets.UTF_8));
+      digest.update((byte) 0);
+      digest.update(reloadableDependencyFiles.getBytes(StandardCharsets.UTF_8));
       return HexFormat.of().formatHex(digest.digest());
     } catch (NoSuchAlgorithmException e) {
       throw new IllegalStateException("JDK must support SHA-256", e);

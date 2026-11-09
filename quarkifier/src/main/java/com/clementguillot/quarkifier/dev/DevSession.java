@@ -124,6 +124,29 @@ public final class DevSession {
   }
 
   /**
+   * The directories of {@code model}'s reloadable workspace dependencies: its dev modules other
+   * than the application and its test classes, in model order.
+   *
+   * <p>Quarkus reads these directories as the model's dependencies, whose content trees list their
+   * files once for the model's lifetime ({@code ResolvedArtifactDependency.getContentTree}, {@code
+   * DirectoryPathTree.getResourceNames}): a class loader a restart creates finds only files that
+   * were there when the tree first listed them. The application and its test classes are
+   * application roots, which every class loader lists afresh ({@code ClassPathElement.fromPath}).
+   *
+   * @param model the session's application model
+   * @throws IllegalStateException if a module does not have exactly one path
+   */
+  public static List<String> reloadableDependencyPaths(BazelApplicationModel model) {
+    var result = new ArrayList<String>();
+    for (BazelApplicationModel.Node node : model.nodes()) {
+      if (!model.applicationId().equals(node.id()) && isModule(model, node)) {
+        result.add(singlePath(node));
+      }
+    }
+    return result;
+  }
+
+  /**
    * The dev modules of {@code model}: the application and every reloadable workspace dependency,
    * exactly the artifacts Quarkus loads into its reloadable class loader.
    *

@@ -4,7 +4,14 @@ A `quarkus_test(reuse_runtime = True)` retains a JVM running upstream Quarkus te
 mode (`IsolatedTestModeMain`). Compatible actions publish changed workspace classes
 through Quarkus hot reload and select their own test classes with
 `TestSupport.runSpecificTestSynchronously`. A different application structure
-bootstraps a new session in the same JVM. Each request still augments and starts
+bootstraps a new session in the same JVM. The structure includes the names of the
+files in each reloadable workspace dependency (a library or frontend module, not the
+application or its test classes): a session's application model lists those
+modules' files once (`ResolvedArtifactDependency.getContentTree`,
+`DirectoryPathTree.getResourceNames`), so a hot reload could not serve a file a
+later build adds, such as a frontend bundle named by its content hash. A build
+that adds or removes such a file starts a new session; one that only changes file
+contents reuses the running one. Each request still augments and starts
 its test application; the JVM and the Compose databases remain alive afterwards.
 Quarkus's synchronous execution runs the selected class to completion; the
 standalone launcher's `fail_fast` option does not interrupt resident class execution.

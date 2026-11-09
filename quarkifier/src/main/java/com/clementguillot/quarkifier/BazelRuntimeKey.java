@@ -97,6 +97,23 @@ public final class BazelRuntimeKey {
   }
 
   /**
+   * The path of every file under {@code modulePaths}, as the worker request's inputs list them,
+   * sorted: {@code <module path>/<path in the module>} lines.
+   *
+   * @param inputs the worker request's inputs
+   * @param modulePaths the modules' directories, as exec paths
+   */
+  public static List<String> moduleFiles(List<Input> inputs, List<String> modulePaths) {
+    var modules = new HashSet<>(modulePaths);
+    return inputs.stream()
+        .map(Input::getPath)
+        .filter(path -> isUnderModule(path, modules))
+        .sorted()
+        .distinct()
+        .toList();
+  }
+
+  /**
    * The runfiles path and content digest of every file the runtime reads from its runfiles, as the
    * worker request's input digests give them, sorted: {@code <runfiles path>\t<hash>/<size>}
    * lines. Each action synchronizes the runtime's staged runfiles to exactly these files, copying

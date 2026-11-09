@@ -2,6 +2,7 @@ package com.clementguillot.quarkifier.dev;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -303,6 +304,41 @@ class DevSessionTest {
             new DevSession.Module(app.toString(), "000-app", app.toRealPath()),
             new DevSession.Module(lib.toString(), "001-lib", lib.toRealPath())),
         modules);
+  }
+
+  @Test
+  void reloadableDependencyPaths_areTheReloadableWorkspaceJarsButNotTheApplication() {
+    var model =
+        model(
+            List.of(
+                node("app", "jar", false, "app", List.of("bazel-out/bin/app")),
+                node("lib", "jar", true, "lib", List.of("bazel-out/bin/lib")),
+                node("maven", "jar", false, null, List.of("external/maven/library.jar")),
+                node("fixed", "jar", false, "fixed", List.of("bazel-out/bin/fixed"))));
+
+    assertEquals(List.of("bazel-out/bin/lib"), DevSession.reloadableDependencyPaths(model));
+  }
+
+  @Test
+  void structureIdentity_changesWithTheNamesOfReloadableDependencyFilesOnly() {
+    var model =
+        model(
+            List.of(
+                node("app", "jar", false, "app", List.of("bazel-out/bin/app")),
+                node("web", "jar", true, "web", List.of("bazel-out/bin/web"))));
+    var modules = DevSession.sessionModuleDeclarations(model, null);
+    String original =
+        ResidentTestRuntimeSession.structureIdentity(
+            model, modules, "", "bazel-out/bin/web/META-INF/resources/_static/app-A.js");
+
+    assertEquals(
+        original,
+        ResidentTestRuntimeSession.structureIdentity(
+            model, modules, "", "bazel-out/bin/web/META-INF/resources/_static/app-A.js"));
+    assertNotEquals(
+        original,
+        ResidentTestRuntimeSession.structureIdentity(
+            model, modules, "", "bazel-out/bin/web/META-INF/resources/_static/app-B.js"));
   }
 
   @Test
