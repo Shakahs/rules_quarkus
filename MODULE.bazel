@@ -56,16 +56,6 @@ use_repo(
 # JVM dependencies
 bazel_dep(name = "rules_java", version = "9.9.0")
 
-# This module's own builds and tests run on the Zulu CRaC JDK (tools/jdk/extensions.bzl,
-# tools/java27.bazelrc); a consumer registers its own JDK.
-zulu_crac_jdk = use_extension("//tools/jdk:extensions.bzl", "zulu_crac_jdk", dev_dependency = True)
-use_repo(zulu_crac_jdk, "zulu_crac_jdk", "zulu_crac_jdk_toolchain_config_repo")
-
-register_toolchains(
-    "@zulu_crac_jdk_toolchain_config_repo//:all",
-    dev_dependency = True,
-)
-
 bazel_dep(name = "rules_jvm_external", version = "6.10")
 
 # The worker protocol, for the incremental Scala.js module tool (//scalajs).

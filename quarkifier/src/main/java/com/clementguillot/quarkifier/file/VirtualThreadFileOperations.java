@@ -15,7 +15,6 @@ import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.StructuredTaskScope;
 import java.util.concurrent.StructuredTaskScope.Subtask;
@@ -23,7 +22,7 @@ import java.util.concurrent.StructuredTaskScope.Subtask;
 /**
  * Runs every file operation as a subtask of a {@link StructuredTaskScope}, on a virtual thread of
  * its own, at most {@value #CONCURRENT_FILE_OPERATIONS} file system calls at a time across the
- * JVM. ({@code StructuredTaskScope} is a preview API in Java 27: the Quarkifier and every JVM that
+ * JVM. ({@code StructuredTaskScope} is a preview API in Java 25: the Quarkifier and every JVM that
  * runs it enable preview features.)
  *
  * <p>A package or module holds hundreds to thousands of files, each copied, linked or read on its
@@ -290,11 +289,10 @@ public final class VirtualThreadFileOperations {
    * Joins {@code scope}'s subtasks, rethrowing the first one's failure as the operation threw it,
    * so a caller sees what a sequential loop would have thrown.
    */
-  public static void joinFileOperations(StructuredTaskScope<?, ?, ExecutionException> scope)
-      throws IOException {
+  public static void joinFileOperations(StructuredTaskScope<?, ?> scope) throws IOException {
     try {
       scope.join();
-    } catch (ExecutionException failed) {
+    } catch (StructuredTaskScope.FailedException failed) {
       switch (failed.getCause()) {
         case IOException failure -> throw failure;
         case RuntimeException failure -> throw failure;

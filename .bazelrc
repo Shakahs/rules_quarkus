@@ -34,8 +34,8 @@ common --lockfile_mode=error
 # rather than user.bazelrc as suggested in the Bazel docs)
 try-import %workspace%/.bazelrc.user
 
-# Load the Java 27 toolchain settings: the Zulu CRaC JDK, whose checkpoints the test runtime uses.
-try-import %workspace%/tools/java27.bazelrc
+# Load Java 25 toolchain settings, the release rules_quarkus supports.
+try-import %workspace%/tools/java25.bazelrc
 
 # Add linters to `aspect lint` command
 common:lint --aspects=//tools/lint:linters.bzl%pmd

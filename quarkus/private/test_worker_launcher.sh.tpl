@@ -225,7 +225,7 @@ prepare_test_jvm() {
     <"${WORKSPACE_DIR}/%{artifact_paths_file}" >"$artifact_paths"
   mkdir -p "$RUNTIME_TMPDIR"
   log_launcher_phase "preparing the test JVM's application model and class path"
-  # The Quarkifier's file operations use StructuredTaskScope, a preview API in Java 27.
+  # The Quarkifier's file operations use StructuredTaskScope, a preview API in Java 25.
   "$JAVA" --enable-preview -XX:+UseCompactObjectHeaders -Djava.util.logging.manager=org.jboss.logmanager.LogManager \
     -jar "$TOOL_JAR" test-runtime \
     --runtime-dir "$RUNTIME_DIR" \

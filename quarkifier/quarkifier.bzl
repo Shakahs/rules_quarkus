@@ -35,7 +35,7 @@ def quarkifier_targets(minor, maven_repo):
         name = lib_name,
         srcs = native.glob(["src/main/java/**/*.java"]) + native.glob(["src/main/java_{minor}/**/*.java".format(minor = minor)]),
         # VirtualThreadFileOperations runs its file operations in StructuredTaskScope, a preview
-        # API in Java 27: every compilation reading the class and every JVM running it enables
+        # API in Java 25: every compilation reading the class and every JVM running it enables
         # preview features.
         javacopts = ["--enable-preview"],
         resources = native.glob(["src/main/resources/**/*"]),

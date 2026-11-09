@@ -441,7 +441,7 @@ java_library(
         "@com_clementguillot_rules_quarkus//quarkus/testing/runtime:TestModeRuntimeWorker.java",
         "@com_clementguillot_rules_quarkus//quarkifier:src/main/java/com/clementguillot/quarkifier/file/VirtualThreadFileOperations.java",
     ],
-    # VirtualThreadFileOperations uses StructuredTaskScope, a preview API in Java 27; the runtime's
+    # VirtualThreadFileOperations uses StructuredTaskScope, a preview API in Java 25; the runtime's
     # JVM and the launcher's worker JVMs enable preview features.
     javacopts = ["--enable-preview"],
     deps = [
