@@ -14,8 +14,7 @@ applications. The Starlark rules invoke the Quarkus build API through the Java
   workspace are not supported.
 - Supported Bazel versions are 7, 8, and 9, with Bzlmod only.
 - Java 25 is required: the Quarkifier uses `StructuredTaskScope`, a preview API in Java 25, and
-  classes compiled with preview features run only on the release that compiled them. A
-  `quarkus_test_checkpoint` checkpoints its JVM with CRaC, so it needs a CRaC JDK.
+  classes compiled with preview features run only on the release that compiled them.
 - The generated `@rules_quarkus` repository contains the public macros, model
   catalogs, and the deployment artifacts, downloaded from the workspace's lock.
   The version-specific Quarkifier is a target of this module, built in the
@@ -44,8 +43,7 @@ Then read the feature document matching the area being changed:
 - `docs/extensions.md` for local extension runtime/deployment modules and
   publishing.
 - `docs/native-image.md` for host or container native compilation.
-- `docs/test-checkpoint.md` for `quarkus_test`'s JUnit Platform test JVM, the
-  `quarkus_test_checkpoint` action and restoring its Warp checkpoint.
+- `docs/test-runtime-reuse.md` for `quarkus_test`'s resident test-mode runtime.
 - `docs/getting-started.md` for the public API and consumer-facing behavior.
 
 If documentation and implementation disagree, do not silently preserve both

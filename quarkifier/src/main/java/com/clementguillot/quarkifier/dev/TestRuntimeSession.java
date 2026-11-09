@@ -31,10 +31,8 @@ import java.util.Set;
  *
  * <p>The model's dev modules are the action's workspace class directories — the application's and
  * every reloadable workspace dependency's — and, like every other artifact the model names, the JVM
- * reads them from the action's runfiles where the launcher mounts them, at the same path in every
- * action, so a JVM checkpointed in one action reads the same paths when another restores it.
- * Nothing is copied. The tests' classes are the suite's merged test classes directory, which the
- * checkpoint action and every test action of the suite hold at the same path.
+ * reads them from the action's runfiles. Nothing is copied. The tests' classes are the suite's
+ * merged test classes directory.
  */
 public final class TestRuntimeSession {
 

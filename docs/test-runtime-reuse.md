@@ -9,9 +9,7 @@ its test application; the JVM and the Compose databases remain alive afterwards.
 Quarkus's synchronous execution runs the selected class to completion; the
 standalone launcher's `fail_fast` option does not interrupt resident class execution.
 
-The application test suites enable this mode by default. Their explicit JVM
-checkpoint actions remain available as manual utilities but are not inputs of
-resident test actions. Browser, service and RDP suites have separate recycling
+The application test suites enable this mode by default. Browser, service and RDP suites have separate recycling
 keys, so incompatible runtime groups do not replace each other's JVM.
 
 ## BuildBuddy owns runner preservation and scheduling
@@ -84,8 +82,8 @@ Compose logs container IDs and start timestamps, so consecutive action logs show
 whether the databases were retained. Quarkus logs each augmentation's duration.
 
 Runner keys include the runtime-mode version. Bump that version after changing
-the retained container layout or configuration. Keep independent checkpoint
-creation and ordinary nonresident test lineages separate from resident suites.
+the retained container layout or configuration. Keep ordinary nonresident test
+lineages separate from resident suites.
 
 The following uncached actions used the original `always`/`newest` policies on 2026-11-09:
 invocation `d2b15b1c-b979-4c9a-9cdf-612ee63e84a9` started JVM PID 1810 cold;

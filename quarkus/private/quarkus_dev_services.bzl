@@ -6,11 +6,8 @@ Compose project the tests start. It writes them into one shell script (dev_servi
 the test launchers and the dev launcher source:
 
   * a quarkus_test or quarkus_integration_test naming it as its `dev_services` starts the guest
-    Docker runtime, exports the image variables and starts the Compose project. Initial JVM
-    startup waits for the services; checkpoint restoration runs concurrently and its restore hook
-    waits for service readiness before reconnecting. A test checkpoint saves the data directories of the services
-    named in `checkpointed_service_data`, which hold what the application's startup wrote, and a
-    test restoring it starts those services from them;
+    Docker runtime, exports the image variables and starts the Compose project, its services
+    with `prebaked_service_data` starting from those declared data directories, before the JVM;
   * a dev target naming it exports the image variables; its own Compose Dev Services start the
     project.
 """
@@ -51,8 +48,8 @@ def _quarkus_dev_services_impl(ctx):
     if ctx.file.compose_file and not ctx.attr.compose_project:
         fail("quarkus_dev_services '{}': a compose_file needs its compose_project".format(ctx.label.name))
 
-    if ctx.attr.checkpointed_service_data and not ctx.file.compose_file:
-        fail("quarkus_dev_services '{}': checkpointed_service_data names services of a compose_file".format(ctx.label.name))
+    if ctx.attr.prebaked_service_data_paths and not ctx.file.compose_file:
+        fail("quarkus_dev_services '{}': prebaked_service_data_paths names services of a compose_file".format(ctx.label.name))
 
     prebaked_services = []
     prebaked_directories = []
@@ -62,16 +59,17 @@ def _quarkus_dev_services_impl(ctx):
             fail("quarkus_dev_services '{}': prebaked data for {} must be one declared directory".format(ctx.label.name, service))
         if service in prebaked_services:
             fail("quarkus_dev_services '{}': duplicate prebaked data for {}".format(ctx.label.name, service))
-        if service not in ctx.attr.checkpointed_service_data:
-            fail("quarkus_dev_services '{}': prebaked service {} needs its container path in checkpointed_service_data".format(ctx.label.name, service))
+        if service not in ctx.attr.prebaked_service_data_paths:
+            fail("quarkus_dev_services '{}': prebaked service {} needs its container path in prebaked_service_data_paths".format(ctx.label.name, service))
         prebaked_services.append(service)
         prebaked_directories.append(files[0])
-    for service in ctx.attr.checkpointed_service_data:
+    for service in ctx.attr.prebaked_service_data_paths:
         if service not in prebaked_services:
-            fail("quarkus_dev_services '{}': checkpointed service {} needs prebaked_service_data".format(ctx.label.name, service))
+            fail("quarkus_dev_services '{}': service {} in prebaked_service_data_paths needs prebaked_service_data".format(ctx.label.name, service))
 
-    # Initial starts and checkpoint creation read declared directory inputs directly. Compose's
-    # bind mount replaces an image-declared volume at the same target without copying image data.
+    # Starts read declared directory inputs directly. Compose's bind mount replaces an
+    # image-declared volume at the same target without copying image data. JSON is YAML, which
+    # Compose reads.
     prebaked_service_data_compose_file = ctx.actions.declare_file(ctx.label.name + ".prebaked-service-data.json")
     ctx.actions.write(
         output = prebaked_service_data_compose_file,
@@ -79,27 +77,10 @@ def _quarkus_dev_services_impl(ctx):
             service: {"volumes": [{
                 "type": "bind",
                 "source": "${RULES_QUARKUS_PREBAKED_SERVICE_DATA_" + str(index) + "}",
-                "target": ctx.attr.checkpointed_service_data[service],
+                "target": ctx.attr.prebaked_service_data_paths[service],
                 "bind": {"create_host_path": False},
             }]}
             for index, service in enumerate(prebaked_services)
-        }}),
-    )
-
-    # The Compose file a test restoring a checkpoint adds to the project's: each checkpointed
-    # service's data directory bind-mounted from the checkpoint in the test's inputs.
-    # JSON is YAML, which Compose reads.
-    checkpointed_service_data_compose_file = ctx.actions.declare_file(ctx.label.name + ".checkpointed-service-data.json")
-    ctx.actions.write(
-        output = checkpointed_service_data_compose_file,
-        content = json.encode({"services": {
-            service: {"volumes": [{
-                "type": "bind",
-                "source": "${RULES_QUARKUS_CHECKPOINTED_SERVICE_DATA_DIR}/" + service,
-                "target": data_directory,
-                "bind": {"create_host_path": False},
-            }]}
-            for service, data_directory in ctx.attr.checkpointed_service_data.items()
         }}),
     )
 
@@ -115,11 +96,9 @@ def _quarkus_dev_services_impl(ctx):
         template = ctx.file._template,
         output = script,
         substitutions = {
-            "%{checkpointed_service_data_compose_file}": _shell_words([_runfile_path(ctx, checkpointed_service_data_compose_file)]),
             "%{prebaked_service_data_compose_file}": _shell_words([_runfile_path(ctx, prebaked_service_data_compose_file)]),
             "%{prebaked_service_directories}": _shell_words([_runfile_path(ctx, directory) for directory in prebaked_directories]),
             "%{prebaked_services}": _shell_words(prebaked_services),
-            "%{checkpointed_services}": _shell_words(ctx.attr.checkpointed_service_data.keys()),
             "%{compose_file}": _shell_words([_runfile_path(ctx, ctx.file.compose_file)] if ctx.file.compose_file else [""]),
             "%{compose_profiles}": _shell_words(ctx.attr.compose_profiles),
             "%{compose_project}": _shell_words([ctx.attr.compose_project]),
@@ -133,7 +112,7 @@ def _quarkus_dev_services_impl(ctx):
         },
     )
     runfiles = ctx.runfiles(
-        files = [script, checkpointed_service_data_compose_file, prebaked_service_data_compose_file, docker_runtime.files_to_run.executable] + container_store_files + container_store_metadata_files + prebaked_directories + image_digests + ([ctx.file.compose_file] if ctx.file.compose_file else []),
+        files = [script, prebaked_service_data_compose_file, docker_runtime.files_to_run.executable] + container_store_files + container_store_metadata_files + prebaked_directories + image_digests + ([ctx.file.compose_file] if ctx.file.compose_file else []),
     ).merge_all([docker_runtime.default_runfiles] + [target[DefaultInfo].default_runfiles for target in image_targets])
     return [
         DefaultInfo(files = depset([script]), runfiles = runfiles),
@@ -181,19 +160,15 @@ quarkus_app's dev target names it as its `dev_services`.""",
         "compose_project_images": attr.string_list(
             doc = "The variables of the images the Compose project's services start.",
         ),
-        "checkpointed_service_data": attr.string_dict(
-            doc = "Each Compose service whose data the application's state at a test checkpoint " +
-                  "depends on, such as a database its startup migrates, keyed to its data " +
-                  "directory in the container. A test checkpoint stops the service once the JVM " +
-                  "has checkpointed and copies the directory into its output; a test restoring " +
-                  "the checkpoint starts the service with the directory in its inputs bind-mounted there.",
+        "prebaked_service_data_paths": attr.string_dict(
+            doc = "Each Compose service of `prebaked_service_data`, keyed to its data directory " +
+                  "in the container, where its prebaked directory is bind-mounted.",
         ),
         "prebaked_service_data": attr.label_keyed_string_dict(
             doc = "Each declared Bazel data directory keyed to its Compose service. Test starts " +
-                  "and checkpoint creation bind-mount these inputs at the container paths in " +
-                  "checkpointed_service_data. REAPI Firecracker inputs are action-private and " +
-                  "writable; no Docker volume is populated from the image. Checkpoint creation " +
-                  "saves the modified directories into its output after stopping the services.",
+                  "bind-mount these inputs at the container paths in prebaked_service_data_paths. " +
+                  "REAPI Firecracker inputs are action-private and writable; no Docker volume is " +
+                  "populated from the image.",
         ),
         "_docker_runtime": attr.label(
             default = Label("//quarkus/private:docker_runtime"),

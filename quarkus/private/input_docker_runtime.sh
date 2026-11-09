@@ -59,11 +59,6 @@ cat >"$runtime_directory/docker.json" <<'EOF'
   "storage-driver": "overlayfs"
 }
 EOF
-# Optional declared gVisor runtime, whose sidecars remain beside its binary in runfiles.
-docker_runtime_arguments=()
-if [ -n "${4:-}" ]; then
-  docker_runtime_arguments+=(--add-runtime "runsc=$(realpath -e "$4")")
-fi
 # Retained daemons must not hold the action's working directory open during workspace release.
 cd /
 setsid nohup containerd --config "$runtime_directory/containerd.toml" \
@@ -77,7 +72,7 @@ until ctr --address /run/containerd/containerd.sock version >/dev/null 2>&1; do
   fi
   sleep 0.2
 done
-setsid nohup dockerd --config-file "$runtime_directory/docker.json" "${docker_runtime_arguments[@]}" \
+setsid nohup dockerd --config-file "$runtime_directory/docker.json" \
   </dev/null >/var/log/quarkus-container-runtime/docker.log 2>&1 &
 echo $! >"$runtime_directory/docker.pid"
 until [ "$(docker info --format '{{.Driver}}' 2>/dev/null || true)" = overlayfs ]; do

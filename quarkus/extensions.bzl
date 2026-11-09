@@ -455,13 +455,12 @@ java_single_jar(
     deps = [":guest_test_worker_classes"],
 )
 # The test JVM runs the entry point on the test's class path, which provides the JUnit Platform
-# launcher and reporting and JUnit Jupiter (the test infrastructure) and the CRaC API
-# (quarkus-core's); the entry point's jar must not carry a second copy of them.
+# launcher and reporting and JUnit Jupiter (the test infrastructure); the entry point's jar must
+# not carry a second copy of them.
 java_library(
     name = "test_jvm_api",
     neverlink = True,
     exports = [
-        "@maven//:org_crac_crac",
         "@maven//:org_junit_jupiter_junit_jupiter_api",
         "@maven//:org_junit_platform_junit_platform_console_standalone",
         "@maven//:org_junit_platform_junit_platform_launcher",
@@ -471,7 +470,6 @@ java_library(
     name = "test_jvm_entry_point_classes",
     testonly = True,
     srcs = ["@com_clementguillot_rules_quarkus//quarkus/testing/runtime:test_jvm_entry_point_sources"],
-    resources = ["@com_clementguillot_rules_quarkus//quarkus/testing/runtime:test_jvm_entry_point_resources"],
     deps = [":test_jvm_api"],
 )
 java_single_jar(
@@ -511,7 +509,7 @@ load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_dev_services.bz
 load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_extension_impl.bzl", "quarkus_extension_runtime_rule")
 load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_native_app_impl.bzl", "quarkus_native_app_rule")
 load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_native_container_app_impl.bzl", "quarkus_native_container_app_rule")
-load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_test_impl.bzl", _quarkus_integration_test = "quarkus_integration_test", _quarkus_test = "quarkus_test", _quarkus_test_checkpoint = "quarkus_test_checkpoint", _quarkus_test_classes_directory = "quarkus_test_classes_directory")
+load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_test_impl.bzl", _quarkus_integration_test = "quarkus_integration_test", _quarkus_test = "quarkus_test", _quarkus_test_classes_directory = "quarkus_test_classes_directory")
 load("@com_clementguillot_rules_quarkus//quarkus/private:versions.bzl", "DEFAULT_NATIVE_BUILDER_IMAGE")
 load("@rules_java//java:java_library.bzl", "java_library")
 
@@ -537,10 +535,6 @@ _TEST_INFRASTRUCTURE_DEPS = [
 # Digest-pinned so the native-image toolchain is part of the action key
 # (a mutable tag lets the same cache key cover different GraalVM versions).
 _DEFAULT_BUILDER_IMAGE = DEFAULT_NATIVE_BUILDER_IMAGE
-
-# The test checkpoint a suite's quarkus_test targets restore (`checkpoint`): an action running a
-# quarkus_test of the suite that checkpoints its JVM after the suite's warm-up class.
-quarkus_test_checkpoint = _quarkus_test_checkpoint
 
 # The container services an application's tests and dev mode run beside (`dev_services`): the
 # images they start and the Compose project the tests start before their JVM.
@@ -864,8 +858,8 @@ def quarkus_test(name, srcs = None, deps = None, test_packages = None, test_clas
     prepared.kwargs["core_deployment_deps"] = _CORE_DEPLOYMENT_DEPS
     prepared.kwargs.setdefault("reuse_runtime", False)
     execution_properties = dict(prepared.kwargs.get("exec_properties", {{}}))
-    # The test JVM mounts its runfiles and runtime directory at fixed paths and runs the Dev
-    # Services' containers: a Firecracker VM, as root.
+    # The test runs the Dev Services' containers on a Docker daemon of its own: a Firecracker VM,
+    # as root.
     execution_properties.setdefault("test.workload-isolation-type", "firecracker")
     execution_properties.setdefault("test.EstimatedFreeDiskBytes", "20GB")
     execution_properties["test.enable-vfs"] = "false"
