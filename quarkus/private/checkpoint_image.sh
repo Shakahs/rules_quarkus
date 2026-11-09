@@ -3,9 +3,9 @@
 
 compress_checkpoint_image() {
   local image_dir="$1" checkpoint_output="$2"
-  log_launcher_phase "compressing checkpoint image with SquashFS/zstd"
+  log_launcher_phase "compressing checkpoint image with SquashFS/LZ4"
   "$CHECKPOINT_MKSQUASHFS" "$image_dir" "$checkpoint_output/image.squashfs" \
-    -comp zstd -b 1M -processors "$(nproc)" -mem 2G -noappend -no-progress \
+    -comp lz4 -b 1M -processors "$(nproc)" -mem 2G -noappend -no-progress \
     -mkfs-time 0 -all-time 0
   log_launcher_phase "checkpoint compressed: $(du -sh "$checkpoint_output/image.squashfs" | cut -f1)"
 }
@@ -20,7 +20,7 @@ mount_checkpoint_image() {
     echo "ERROR: mounted checkpoint has no core.img" >&2
     return 1
   fi
-  log_launcher_phase "checkpoint mounted directly: $checkpoint_image -> $CHECKPOINT_IMAGE_DIR (SquashFS/zstd)"
+  log_launcher_phase "checkpoint mounted directly: $checkpoint_image -> $CHECKPOINT_IMAGE_DIR (SquashFS/LZ4)"
 }
 
 unmount_checkpoint_image() {

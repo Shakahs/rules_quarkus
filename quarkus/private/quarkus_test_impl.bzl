@@ -120,7 +120,7 @@ _TEST_JVM_FLAGS = [
 QuarkusTestCheckpointInfo = provider(
     doc = "A test checkpoint: a test JVM that has run a suite's warm-up class, its application started.",
     fields = {
-        "directory": "The checkpoint: a directory holding image.squashfs, the zstd-compressed Warp " +
+        "directory": "The checkpoint: a directory holding image.squashfs, the LZ4-compressed Warp " +
                      "image, and runtime/, the JVM's runtime " +
                      "directory as is: its application model, its working directory and the files " +
                      "Quarkus wrote before the checkpoint.",
@@ -652,7 +652,7 @@ def _test_attrs(integration = False):
         "checkpoint_mksquashfs": attr.label(
             executable = True,
             cfg = "exec",
-            doc = "mksquashfs CLI with zstd support, required by the test used for checkpoint capture. Restoring tests mount the image directly and do not need this tool.",
+            doc = "mksquashfs CLI with LZ4 support, required by the test used for checkpoint capture. Restoring tests mount the image directly and do not need this tool.",
         ),
         "_checkpoint_image_helper": attr.label(default = Label("//quarkus/private:checkpoint_image.sh"), allow_single_file = True),
         "dev_services": attr.label(
@@ -853,7 +853,7 @@ The action runs `test`'s launcher, which runs the suite's classes in one JUnit P
 JVM checkpoints (Warp, -XX:CRaCEngine=warp) on scratch. The launcher compresses the image into the
 action's output directory beside the JVM's runtime directory. Each quarkus_test of the suite but the warm-up
 class's names this as its `checkpoint`: it puts the runtime directory back at its path and
-restores the JVM directly from a read-only mount of the zstd-compressed SquashFS image.
+restores the JVM directly from a read-only mount of the LZ4-compressed SquashFS image.
 Its execution goes on with its classes, in the running application when they share the
 warm-up class's test profile and resources. The action needs root and the kernel's mounts: its
 `exec_properties` must give it a Firecracker VM, as its tests'.""",

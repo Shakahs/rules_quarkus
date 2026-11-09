@@ -35,7 +35,7 @@ CHECKPOINT_MOUNT_DIR="$TEST_JVM_ROOT/checkpoint-image"
 CHECKPOINT_MKSQUASHFS="$WORKSPACE_DIR/%{checkpoint_mksquashfs}"
 source "$WORKSPACE_DIR/%{checkpoint_image_helper}"
 
-# The declared output holds the zstd-compressed SquashFS Warp image, the runtime directory and
+# The declared output holds the LZ4-compressed SquashFS Warp image, the runtime directory and
 # services' data. Warp writes on scratch and restores directly from the mounted compressed input.
 CHECKPOINT="%{checkpoint}"
 if [ -n "${QUARKUS_TEST_CHECKPOINT_DIR:-}" ]; then

@@ -7,7 +7,7 @@ augmenting an application for each test profile and test resource, starting the 
 warming the JVM's code. A `quarkus_test_checkpoint` pays it once. A Bazel action runs the suite's
 warm-up class, then checkpoints the JVM with the JDK's Warp engine (CRaC, `-XX:CRaCEngine=warp`)
 while the warm-up class's application is still running. The output is a directory holding the
-image in a zstd-compressed SquashFS filesystem (`image.squashfs`) and the JVM's runtime directory as is.
+image in an LZ4-compressed SquashFS filesystem (`image.squashfs`) and the JVM's runtime directory as is.
 Each test that names the checkpoint puts the runtime directory back at its path, restores the JVM
 directly from the mounted compressed input, and runs its own class in the running application.
 
@@ -50,7 +50,7 @@ application of the suite, starts the warm-up class's application and writes the 
 every class of the suite.
 
 Warp writes the uncompressed image on the executor's scratch disk. The launcher uses upstream
-`mksquashfs -comp zstd` to package its files into the declared output. Only the
+`mksquashfs -comp lz4` to package its files into the declared output. Only the
 compressed image, runtime directory and services' data need to fit on the action's workspace disk.
 The capture test's `checkpoint_mksquashfs` attribute declares the executable and its runfiles;
 this repository obtains it from `bazel_linux_packages`. Restoring tests do not need a compression
@@ -110,7 +110,7 @@ the container CLI the Dev Services need. The launcher:
    exit code, OOM status, stop signal, timestamps and shutdown output, then saves their data.
    Every container must have exited with code zero, without an OOM or runtime error. A failed
    shutdown, including a forced kill after the stop timeout, fails capture before any data is copied.
-6. writes `image.squashfs` with zstd compression and removes the uncompressed capture from scratch.
+6. writes `image.squashfs` with LZ4 compression and removes the uncompressed capture from scratch.
 
 The JVM writes its runtime directly into the output directory. Service data is captured after
 the services stop.
