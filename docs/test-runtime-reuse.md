@@ -66,6 +66,21 @@ SOCI or layer extraction. Prebaked database directories are retained once and
 bind-mounted from guest storage; no Docker volume-population step is used.
 Subsequent actions reuse the running daemon and containers.
 
+## Reuse only intact services
+
+An action reuses a retained container only while it is still running, has never
+restarted, and, for a prebaked service, its data was copied from a prebaked
+directory with this action's content digest (the rule's
+`PrebakedServiceDataDigest` action). Any other container is removed with its
+volumes, and a prebaked service's retained data is discarded unless its own
+container is reused: a server that crashed, or stopped outside the action that
+ran it, leaves data no later action may start from. The service then starts
+anew from a fresh copy of the action's prebaked directory, which is copied whole
+or not at all. When any service is replaced this way, the retained runtime is
+terminated and starts cold, because its application connected to and migrated
+the service that was replaced. The launcher logs each discarded container with
+its state, and each discarded data directory.
+
 ## Evidence
 
 Every resident test writes `runtime-reuse.txt` and the declared

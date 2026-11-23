@@ -23,6 +23,8 @@ DEV_SERVICES_CONTAINER_STORE_METADATA=%{container_store_metadata}
 # Compose file mounting them directly.
 PREBAKED_SERVICES=(%{prebaked_services})
 PREBAKED_SERVICE_DIRECTORIES=(%{prebaked_service_directories})
+# Each prebaked directory's content digest, in the order of the services.
+PREBAKED_SERVICE_DIGESTS=(%{prebaked_service_digests})
 PREBAKED_SERVICE_DATA_COMPOSE_FILE=%{prebaked_service_data_compose_file}
 
 # UTC with milliseconds, as the Quarkus log and the snapshotter's log time their own lines.
@@ -148,6 +150,9 @@ start_dev_services() {
   for profile in "${DEV_SERVICES_COMPOSE_PROFILES[@]}"; do
     DEV_SERVICES_COMPOSE_ARGUMENTS+=(--profile "$profile")
   done
+  if [ "$start_mode" = retained ]; then
+    discard_unusable_retained_services
+  fi
   if [ "${#PREBAKED_SERVICES[@]}" -gt 0 ]; then
     if [ "$start_mode" = retained ]; then
       local index service directory
@@ -155,8 +160,13 @@ start_dev_services() {
         service="${PREBAKED_SERVICES[$index]}"
         directory="$RETAINED_DEV_SERVICES_DIR/$service"
         if [ ! -d "$directory" ]; then
-          mkdir -p "$directory"
-          cp -a "$RUNFILES_DIR/${PREBAKED_SERVICE_DIRECTORIES[$index]}/." "$directory/"
+          # Copied whole or not at all: an action ended mid-copy leaves only the partial copy.
+          rm -rf "$directory.partial"
+          mkdir -p "$directory.partial"
+          cp -a "$RUNFILES_DIR/${PREBAKED_SERVICE_DIRECTORIES[$index]}/." "$directory.partial/"
+          cp "$RUNFILES_DIR/${PREBAKED_SERVICE_DIGESTS[$index]}" "$directory.digest"
+          mv "$directory.partial" "$directory"
+          log_dev_services_phase "$service prebaked data copied to $directory"
         fi
         export "RULES_QUARKUS_PREBAKED_SERVICE_DATA_$index=$directory"
       done
@@ -174,6 +184,52 @@ start_dev_services() {
       docker inspect --format 'retained service: {{index .Config.Labels "com.docker.compose.service"}} container={{.Id}} started_at={{.State.StartedAt}}' "$container"
     done
   fi
+}
+
+# A retained service is reused only while it is the one an earlier action left running: its
+# container still running and never restarted, and, for a prebaked service, its data copied from
+# this action's prebaked directory. Any other container is removed with its volumes, and a
+# prebaked service's data is discarded unless its container is reused, so the service starts anew
+# from this action's prebaked directory: a server that crashed, or stopped without the action that
+# ran it, leaves data no later action may start from. RETAINED_DEV_SERVICES_REPLACED tells the
+# resident launcher that a service it reused is gone, so a retained runtime must not be reused
+# either: its application connected to, and migrated, the service that was replaced.
+discard_unusable_retained_services() {
+  local container service state index directory
+  local -A discarded=() reusable=()
+  RETAINED_DEV_SERVICES_REPLACED=false
+  for index in "${!PREBAKED_SERVICES[@]}"; do
+    service="${PREBAKED_SERVICES[$index]}"
+    directory="$RETAINED_DEV_SERVICES_DIR/$service"
+    if [ -d "$directory" ] && ! cmp --silent "$RUNFILES_DIR/${PREBAKED_SERVICE_DIGESTS[$index]}" "$directory.digest"; then
+      log_dev_services_phase "retained $service data was copied from other prebaked data"
+      discarded[$service]=1
+    fi
+  done
+  for container in $(docker compose --project-name "$RULES_QUARKUS_COMPOSE_PROJECT" \
+    --file "$RUNFILES_DIR/$DEV_SERVICES_COMPOSE_FILE" --profile '*' ps --all --quiet </dev/null); do
+    service=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.service"}}' "$container")
+    state=$(docker inspect --format '{{.State.Status}} restarts={{.RestartCount}} exit={{.State.ExitCode}}' "$container")
+    if [ "$state" = "running restarts=0 exit=0" ] && [ -z "${discarded[$service]:-}" ]; then
+      reusable[$service]=1
+      continue
+    fi
+    log_dev_services_phase "retained $service discarded: container=$container $state"
+    docker rm --force --volumes "$container" >/dev/null </dev/null
+    discarded[$service]=1
+    RETAINED_DEV_SERVICES_REPLACED=true
+  done
+  for index in "${!PREBAKED_SERVICES[@]}"; do
+    service="${PREBAKED_SERVICES[$index]}"
+    directory="$RETAINED_DEV_SERVICES_DIR/$service"
+    if [ -d "$directory" ] && [ -z "${reusable[$service]:-}" ]; then
+      log_dev_services_phase "retained $service data discarded: no running container of it to reuse"
+      rm -rf "$directory" "$directory.digest"
+      RETAINED_DEV_SERVICES_REPLACED=true
+    fi
+  done
+  rm -rf "$RETAINED_DEV_SERVICES_DIR"/*.partial
+  export RETAINED_DEV_SERVICES_REPLACED
 }
 
 # Saves the logs of the `logged_services` among the test action's undeclared outputs, as

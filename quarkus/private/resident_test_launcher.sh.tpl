@@ -81,6 +81,11 @@ DEV_SERVICES_SCRIPT="%{dev_services_script}"
 if [ -n "$DEV_SERVICES_SCRIPT" ]; then
   source "$RUNFILES_DIR/$DEV_SERVICES_SCRIPT"
   start_dev_services retained
+  # The retained runtime's application connected to, and migrated, the services that were
+  # replaced, so it starts anew against the new ones.
+  if [ "$RETAINED_DEV_SERVICES_REPLACED" = true ]; then
+    terminate_recorded_runtime "$RUNTIME_DIR"
+  fi
 fi
 
 # Where this action's runfiles hold each artifact the model names at its exec path.

@@ -81,6 +81,23 @@ def _quarkus_dev_services_impl(ctx):
         if service not in prebaked_services:
             fail("quarkus_dev_services '{}': service {} in prebaked_service_data_paths needs prebaked_service_data".format(ctx.label.name, service))
 
+    # Each prebaked directory's content digest: a resident launcher reuses a retained copy of the
+    # directory only while it was copied from a directory of this digest (dev_services.sh.tpl).
+    prebaked_digests = []
+    for index, directory in enumerate(prebaked_directories):
+        digest = ctx.actions.declare_file("{}.prebaked-service-data-{}.sha256".format(ctx.label.name, index))
+        ctx.actions.run_shell(
+            inputs = [directory],
+            outputs = [digest],
+            arguments = [directory.path, digest.path],
+            command = 'output="$PWD/$2" && cd "$1" && ' +
+                      "find . \\( -type f -o -type l \\) -print0 | LC_ALL=C sort -z | " +
+                      "xargs -0 --no-run-if-empty sha256sum | sha256sum | cut -d' ' -f1 >\"$output\"",
+            mnemonic = "PrebakedServiceDataDigest",
+            progress_message = "Digesting the prebaked data of %{label}",
+        )
+        prebaked_digests.append(digest)
+
     # Starts read declared directory inputs directly. Compose's bind mount replaces an
     # image-declared volume at the same target without copying image data. JSON is YAML, which
     # Compose reads.
@@ -112,6 +129,7 @@ def _quarkus_dev_services_impl(ctx):
         substitutions = {
             "%{prebaked_service_data_compose_file}": _shell_words([_runfile_path(ctx, prebaked_service_data_compose_file)]),
             "%{prebaked_service_directories}": _shell_words([_runfile_path(ctx, directory) for directory in prebaked_directories]),
+            "%{prebaked_service_digests}": _shell_words([_runfile_path(ctx, digest) for digest in prebaked_digests]),
             "%{prebaked_services}": _shell_words(prebaked_services),
             "%{compose_file}": _shell_words([_runfile_path(ctx, ctx.file.compose_file)] if ctx.file.compose_file else [""]),
             "%{compose_profiles}": _shell_words(ctx.attr.compose_profiles),
@@ -128,7 +146,7 @@ def _quarkus_dev_services_impl(ctx):
         },
     )
     runfiles = ctx.runfiles(
-        files = [script, prebaked_service_data_compose_file, docker_runtime.files_to_run.executable] + container_store_files + container_store_metadata_files + prebaked_directories + image_digests + ([ctx.file.compose_file] if ctx.file.compose_file else []),
+        files = [script, prebaked_service_data_compose_file, docker_runtime.files_to_run.executable] + container_store_files + container_store_metadata_files + prebaked_directories + prebaked_digests + image_digests + ([ctx.file.compose_file] if ctx.file.compose_file else []),
     ).merge_all([docker_runtime.default_runfiles] + [target[DefaultInfo].default_runfiles for target in image_targets])
     dev_runfiles = runfiles.merge_all([
         ctx.runfiles(files = [loader[DefaultInfo].files_to_run.executable]).merge(loader[DefaultInfo].default_runfiles)
