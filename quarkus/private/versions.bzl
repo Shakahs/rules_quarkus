@@ -5,14 +5,14 @@
 # Users MUST use one of these exact versions.
 SUPPORTED_VERSIONS = {
     "3.39": "3.39.5",
-    "3.40": "3.40.1.1",
+    "3.40": "3.40.1.2",
 }
 
 # Source archives used to compile the dependency-directory indexing correction.
 # Checksums are pinned alongside the exact supported Quarkus versions.
 CORE_DEPLOYMENT_SOURCES_SHA256 = {
     "3.39.5": "3f19a9ff67df49f38a74f4d182bfd779a9141315321f467bb9d6994c9e005d0a",
-    "3.40.1.1": "5367eb371f39da3446686f741fa7e4d7be41c6ca949822ac967f483fbf0ee69e",
+    "3.40.1.2": "42922493682ca50d0e10c6fc1c4d2ae3037ca0da4adb7a0228bd68c6c72263e1",
 }
 
 # Version of rules_quarkus itself — must match the version in MODULE.bazel.

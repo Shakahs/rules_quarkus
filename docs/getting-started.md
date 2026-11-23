@@ -31,8 +31,8 @@ Use `rules_jvm_external` to declare your Quarkus runtime dependencies. Only decl
 maven = use_extension("@rules_jvm_external//:extensions.bzl", "maven")
 maven.install(
     artifacts = [
-        "io.quarkus:quarkus-rest:3.40.1.1",
-        "io.quarkus:quarkus-arc:3.40.1.1",
+        "io.quarkus:quarkus-rest:3.40.1.2",
+        "io.quarkus:quarkus-arc:3.40.1.2",
     ],
     lock_file = "//:maven_install.json",
 )
@@ -41,9 +41,9 @@ use_repo(maven, "maven")
 
 Run `bazel run @maven//:pin` to generate the `maven_install.json` lock file.
 
-> **Supported versions**: You must use exactly `3.39.5` or `3.40.1.1`. These are the only supported patch versions.
+> **Supported versions**: You must use exactly `3.39.5` or `3.40.1.2`. These are the only supported patch versions.
 >
-> **Known limitation**: a single Bazel workspace can configure only one `quarkus.toolchain()` today. You can choose `3.39.5` or `3.40.1.1` per workspace, but you cannot build different Quarkus minor versions side by side in the same workspace yet.
+> **Known limitation**: a single Bazel workspace can configure only one `quarkus.toolchain()` today. You can choose `3.39.5` or `3.40.1.2` per workspace, but you cannot build different Quarkus minor versions side by side in the same workspace yet.
 
 ## 3. Configure the Quarkus Toolchain
 
@@ -53,7 +53,7 @@ quarkus = use_extension(
     "quarkus",
 )
 quarkus.toolchain(
-    quarkus_version = "3.40.1.1",
+    quarkus_version = "3.40.1.2",
     lock_file = "//:maven_install.json",
 )
 use_repo(quarkus, "rules_quarkus")
@@ -74,7 +74,7 @@ different `MODULE.bazel` configurations.
 
 | Attribute | Default | Description |
 |---|---|---|
-| `quarkus_version` | (required) | Quarkus version: `"3.39.5"` or `"3.40.1.1"` |
+| `quarkus_version` | (required) | Quarkus version: `"3.39.5"` or `"3.40.1.2"` |
 | `lock_file` | (required) | rules_jvm_external v3 `maven_install.json`: the only source of artifacts, versions, and the dependency graph |
 | `build_time_artifacts` | `[]` | Artifacts added to `maven.install` only because Quarkus descriptors name them (deployment artifacts, conditional dependencies, the dev-mode bootstrap), as `groupId:artifactId` or `groupId:artifactId:version`. Repository setup fails on an entry the lock lacks or no descriptor names |
 | `artifact_repositories` | Maven Central | Maven repositories holding every artifact in `lock_file` |
@@ -511,11 +511,11 @@ bazel_dep(name = "rules_jvm_external", version = "6.10")
 maven = use_extension("@rules_jvm_external//:extensions.bzl", "maven")
 maven.install(
     artifacts = [
-        "io.quarkus:quarkus-rest:3.40.1.1",
-        "io.quarkus:quarkus-arc:3.40.1.1",
+        "io.quarkus:quarkus-rest:3.40.1.2",
+        "io.quarkus:quarkus-arc:3.40.1.2",
         # Test dependencies
-        "io.quarkus:quarkus-junit:3.40.1.1",
-        "io.quarkus:quarkus-jacoco:3.40.1.1",
+        "io.quarkus:quarkus-junit:3.40.1.2",
+        "io.quarkus:quarkus-jacoco:3.40.1.2",
         "io.rest-assured:rest-assured:5.5.6",
         "org.junit.jupiter:junit-jupiter:5.13.4",
         "org.junit.platform:junit-platform-console-standalone:1.13.4",
@@ -528,7 +528,7 @@ use_repo(maven, "maven")
 quarkus = use_extension("@com_clementguillot_rules_quarkus//quarkus:extensions.bzl", "quarkus")
 quarkus.toolchain(
     lock_file = "//:maven_install.json",
-    quarkus_version = "3.40.1.1",
+    quarkus_version = "3.40.1.2",
 )
 use_repo(quarkus, "rules_quarkus")
 ```

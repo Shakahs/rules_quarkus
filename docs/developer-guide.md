@@ -110,7 +110,7 @@ Its `maven_install.json` must hold the build-time artifacts the extension descri
 
 ```starlark
 quarkus.toolchain(
-    quarkus_version = "3.40.1.1",  # or "3.39.5"
+    quarkus_version = "3.40.1.2",  # or "3.39.5"
     lock_file = "//:maven_install.json",
     build_time_artifacts = ["io.quarkus:quarkus-rest-deployment", ...],
 )
@@ -140,7 +140,7 @@ Defined in `quarkus/private/versions.bzl`:
 # Dict mapping minor version → supported patch version
 SUPPORTED_VERSIONS = {
     "3.39": "3.39.5",
-    "3.40": "3.40.1.1",
+    "3.40": "3.40.1.2",
 }
 _RULES_VERSION = "$Format:%(describe:tags=true)$"
 RULES_VERSION = "0.0.0" if _RULES_VERSION.startswith("$Format") else _RULES_VERSION.replace("v", "", 1)

@@ -109,9 +109,9 @@ maven.install(
     name = "maven_3_40",
     artifacts = [
         # Quarkifier deps (Quarkus 3.40)
-        "io.quarkus:quarkus-core:3.40.1.1",
-        "io.quarkus:quarkus-core-deployment:3.40.1.1",
-        "io.quarkus.arc:arc:3.40.1.1",
+        "io.quarkus:quarkus-core:3.40.1.2",
+        "io.quarkus:quarkus-core-deployment:3.40.1.2",
+        "io.quarkus.arc:arc:3.40.1.2",
         # The model transport's JSON mapping, at the Jackson version Quarkus 3.40 pins
         "com.fasterxml.jackson.core:jackson-databind:2.21.7",
         # The tab-separated manifests the rules write
