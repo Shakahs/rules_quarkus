@@ -132,6 +132,26 @@ maven.install(
 )
 use_repo(maven, "maven_3_40")
 
+# Quarkus 4.0 dependencies
+maven.install(
+    name = "maven_4_0",
+    artifacts = [
+        "io.quarkus:quarkus-core:4.0.1",
+        "io.quarkus:quarkus-core-deployment:4.0.1",
+        "io.quarkus.arc:arc:4.0.1",
+        "com.fasterxml.jackson.core:jackson-databind:2.21.7",
+        "org.apache.commons:commons-csv:1.14.1",
+        "info.picocli:picocli:4.7.7",
+        "org.junit.platform:junit-platform-launcher:6.0.3",
+        "org.junit.platform:junit-platform-console-standalone:6.0.3",
+        "org.junit.jupiter:junit-jupiter:6.0.3",
+    ],
+    fetch_sources = True,
+    known_contributing_modules = ["bazel_worker_java", "protobuf"],
+    lock_file = "//:maven_install_4_0.json",
+)
+use_repo(maven, "maven_4_0")
+
 # The incremental Scala.js module tool (//scalajs). The tool is compiled against these zinc and
 # linker APIs and run against the versions a consumer's `scala_js_dev_toolchain` names; the
 # compiler, the bridge and the Scala.js libraries are here for the tool's own test, which runs

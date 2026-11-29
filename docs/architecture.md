@@ -3,8 +3,8 @@
 `rules_quarkus` provides Bazel-native rules for building and running Quarkus JVM applications. Instead of wrapping Maven/Gradle plugins, it invokes the Quarkus internal build API (`io.quarkus.deployment`) directly through a custom Java tool called the **Quarkifier**. This gives Bazel full control over caching, sandboxing, and dependency tracking.
 
 - **Module**: `com_clementguillot_rules_quarkus`
-- **Quarkus versions**: 3.39.5, 3.40.1.2
-- **Version scope**: one configured Quarkus version per Bazel workspace (`3.39.5` or `3.40.1.2`)
+- **Quarkus versions**: 3.39.5, 3.40.1.2, 4.0.1
+- **Version scope**: one configured Quarkus version per Bazel workspace
 - **Java**: 25+
 - **Bazel**: 7+, 8+, or 9+ (bzlmod only, WORKSPACE not supported)
 
@@ -71,7 +71,7 @@ graph TD
 
 The `quarkus` module extension (`quarkus/extensions.bzl`) creates a single unified repository:
 
-Current limitation: the extension consumes the first `quarkus.toolchain()` tag and creates a fixed repository name (`@rules_quarkus`). This means version selection is workspace-wide. You can choose `3.39.5` or `3.40.1.2` per workspace, but one workspace cannot currently build different Quarkus versions side by side.
+Current limitation: the extension consumes the first `quarkus.toolchain()` tag and creates a fixed repository name (`@rules_quarkus`). This means version selection is workspace-wide; one workspace cannot currently build different Quarkus versions side by side.
 
 ### @rules_quarkus
 
@@ -226,9 +226,11 @@ rules_quarkus/
 │       ├── main/java/...           # Quarkifier tool source (shared across versions)
 │       ├── main/java_3_39/...      # Version-specific source for Quarkus 3.39
 │       ├── main/java_3_40/...      # Version-specific source for Quarkus 3.40
+│       ├── main/java_4_0/...       # Version-specific source for Quarkus 4.0
 │       └── test/java/...           # Unit + property-based tests
 ├── examples/
 │   ├── helloworld_3_39/            # Example project using Quarkus 3.39
-│   └── helloworld_3_40/            # Example project using Quarkus 3.40
+│   ├── helloworld_3_40/            # Example project using Quarkus 3.40
+│   └── helloworld_4_0/             # Example project using Quarkus 4.0
 └── e2e/smoke/                      # E2E smoke tests (bzlmod, Bazel 7/8/9)
 ```

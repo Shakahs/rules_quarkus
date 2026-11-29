@@ -1,0 +1,45 @@
+module(name = "helloworld_4_0")
+
+bazel_dep(name = "com_clementguillot_rules_quarkus", version = "0.0.0", dev_dependency = True)
+local_path_override(module_name = "com_clementguillot_rules_quarkus", path = "../..")
+git_override(
+    module_name = "bazel_remote_apis",
+    remote = "https://github.com/bazelbuild/remote-apis.git",
+    commit = "c2c07e3d718d3d490a4958344d9c3e47de0bfaf3",
+)
+bazel_dep(name = "rules_java", version = "9.9.0")
+bazel_dep(name = "rules_jvm_external", version = "7.2")
+
+QUARKUS_BUILD_TIME_ARTIFACTS = [
+    "io.quarkus:quarkus-arc-deployment:4.0.1",
+    "io.quarkus:quarkus-arc-dev:4.0.1",
+    "io.quarkus:quarkus-devui:4.0.1",
+    "io.quarkus:quarkus-devui-deployment:4.0.1",
+    "io.quarkus:quarkus-rest-deployment:4.0.1",
+    "io.quarkus:quarkus-rest-dev:4.0.1",
+    "io.quarkus:quarkus-rest-kotlin:4.0.1",
+    "io.quarkus:quarkus-rest-kotlin-deployment:4.0.1",
+    "io.quarkus:quarkus-bootstrap-maven-resolver:4.0.1",
+]
+
+maven = use_extension("@rules_jvm_external//:extensions.bzl", "maven")
+maven.install(
+    artifacts = [
+        "io.quarkus:quarkus-arc:4.0.1",
+        "io.quarkus:quarkus-rest:4.0.1",
+    ] + QUARKUS_BUILD_TIME_ARTIFACTS,
+    boms = ["io.quarkus.platform:quarkus-bom:4.0.1"],
+    known_contributing_modules = ["protobuf"],
+    lock_file = "//:maven_install.json",
+    repositories = ["https://repo.maven.apache.org/maven2", "https://repo.mvnpm.org/maven2"],
+    resolver = "maven",
+)
+use_repo(maven, "maven")
+
+quarkus = use_extension("@com_clementguillot_rules_quarkus//quarkus:extensions.bzl", "quarkus")
+quarkus.toolchain(
+    build_time_artifacts = QUARKUS_BUILD_TIME_ARTIFACTS,
+    lock_file = "//:maven_install.json",
+    quarkus_version = "4.0.1",
+)
+use_repo(quarkus, "rules_quarkus")

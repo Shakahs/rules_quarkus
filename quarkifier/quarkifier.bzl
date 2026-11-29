@@ -8,6 +8,7 @@ suffixed with the sanitized minor version (e.g., _3_40).
 load("@rules_java//java:java_binary.bzl", "java_binary")
 load("@rules_java//java:java_library.bzl", "java_library")
 load("@rules_java//java:java_test.bzl", "java_test")
+load("//quarkifier:merge_config_roots.bzl", "merge_config_roots")
 load("//tools/lint:linters.bzl", "pmd_test")
 
 def quarkifier_targets(minor, maven_repo):
@@ -31,6 +32,45 @@ def quarkifier_targets(minor, maven_repo):
         resource_strip_prefix = "quarkifier/src/main/resources_" + minor,
     )
 
+    library_deps = [
+        ":" + version_res_name,
+        "@bazel_remote_apis//build/bazel/remote/execution/v2:remote_execution_java_proto",
+        "@bazel_worker_java//:worker_protocol_java_proto",
+        "@bazel_worker_java//src/main/java/com/google/devtools/build/lib/worker:work_request_handlers",
+        # Quarkus Bootstrap
+        maven_repo + "//:io_quarkus_quarkus_bootstrap_app_model",
+        maven_repo + "//:io_quarkus_quarkus_bootstrap_core",
+        maven_repo + "//:io_quarkus_quarkus_bootstrap_runner",
+        # Quarkus Core + deployment (contains AugmentActionImpl)
+        maven_repo + "//:io_quarkus_quarkus_core",
+        maven_repo + "//:io_quarkus_quarkus_core_deployment",
+        # HotReplacementSetup, which the dev session's hook implements.
+        maven_repo + "//:io_quarkus_quarkus_development_mode_spi",
+        # ArC runtime needs to be in the deploy jar so ASM's ClassWriter can resolve
+        # types like io.quarkus.arc.impl.ParameterizedTypeImpl during augmentation.
+        maven_repo + "//:io_quarkus_arc_arc",
+        # CLI framework
+        maven_repo + "//:info_picocli_picocli",
+        # Logging
+        maven_repo + "//:org_jboss_logging_jboss_logging",
+        # Parse SmallRye configuration expressions so every referenced
+        # value can be checked for hermetic source provenance.
+        maven_repo + "//:io_smallrye_common_smallrye_common_expression",
+        # Writes a JVM package as a container image layer (FastJarImageLayer).
+        maven_repo + "//:org_apache_commons_commons_compress",
+        # Maps the model transport's JSON documents (TransportDocumentMapper).
+        maven_repo + "//:com_fasterxml_jackson_core_jackson_annotations",
+        maven_repo + "//:com_fasterxml_jackson_core_jackson_core",
+        maven_repo + "//:com_fasterxml_jackson_core_jackson_databind",
+        # Parses the tab-separated manifests (TabSeparatedManifestReader).
+        maven_repo + "//:org_apache_commons_commons_csv",
+    ]
+
+    # singlejar copies ordinary resources from the first jar that provides them.
+    # Put the combined registrations in the Quarkifier's own jar before its dependencies.
+    config_roots_name = "config_roots_" + minor
+    merge_config_roots(name = config_roots_name, deps = library_deps)
+
     java_library(
         name = lib_name,
         srcs = native.glob(["src/main/java/**/*.java"]) + native.glob(["src/main/java_{minor}/**/*.java".format(minor = minor)]),
@@ -38,41 +78,9 @@ def quarkifier_targets(minor, maven_repo):
         # API in Java 25: every compilation reading the class and every JVM running it enables
         # preview features.
         javacopts = ["--enable-preview"],
-        resources = native.glob(["src/main/resources/**/*"]),
+        resources = native.glob(["src/main/resources/**/*"]) + [":" + config_roots_name],
         visibility = ["//quarkifier:__pkg__"],
-        deps = [
-            ":" + version_res_name,
-            "@bazel_remote_apis//build/bazel/remote/execution/v2:remote_execution_java_proto",
-            "@bazel_worker_java//:worker_protocol_java_proto",
-            "@bazel_worker_java//src/main/java/com/google/devtools/build/lib/worker:work_request_handlers",
-            # Quarkus Bootstrap
-            maven_repo + "//:io_quarkus_quarkus_bootstrap_app_model",
-            maven_repo + "//:io_quarkus_quarkus_bootstrap_core",
-            maven_repo + "//:io_quarkus_quarkus_bootstrap_runner",
-            # Quarkus Core + deployment (contains AugmentActionImpl)
-            maven_repo + "//:io_quarkus_quarkus_core",
-            maven_repo + "//:io_quarkus_quarkus_core_deployment",
-            # HotReplacementSetup, which the dev session's hook implements.
-            maven_repo + "//:io_quarkus_quarkus_development_mode_spi",
-            # ArC runtime — needed in the deploy jar so ASM's ClassWriter can resolve
-            # types like io.quarkus.arc.impl.ParameterizedTypeImpl during augmentation.
-            maven_repo + "//:io_quarkus_arc_arc",
-            # CLI framework
-            maven_repo + "//:info_picocli_picocli",
-            # Logging
-            maven_repo + "//:org_jboss_logging_jboss_logging",
-            # Parse SmallRye configuration expressions so every referenced
-            # value can be checked for hermetic source provenance.
-            maven_repo + "//:io_smallrye_common_smallrye_common_expression",
-            # Writes a JVM package as a container image layer (FastJarImageLayer).
-            maven_repo + "//:org_apache_commons_commons_compress",
-            # Maps the model transport's JSON documents (TransportDocumentMapper).
-            maven_repo + "//:com_fasterxml_jackson_core_jackson_annotations",
-            maven_repo + "//:com_fasterxml_jackson_core_jackson_core",
-            maven_repo + "//:com_fasterxml_jackson_core_jackson_databind",
-            # Parses the tab-separated manifests (TabSeparatedManifestReader).
-            maven_repo + "//:org_apache_commons_commons_csv",
-        ],
+        deps = library_deps,
     )
 
     java_binary(

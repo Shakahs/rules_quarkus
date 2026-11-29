@@ -38,7 +38,8 @@ rules_quarkus/
 │           └── ...
 ├── examples/                 # Example workspaces
 │   ├── helloworld_3_39/      # Quarkus 3.39 example
-│   └── helloworld_3_40/      # Quarkus 3.40 example
+│   ├── helloworld_3_40/      # Quarkus 3.40 example
+│   └── helloworld_4_0/       # Quarkus 4.0 example
 ├── e2e/smoke/                # E2E smoke tests (bzlmod, Bazel 7/8/9)
 └── dev/                      # Gazelle and dev tooling
 ```
@@ -141,6 +142,7 @@ Defined in `quarkus/private/versions.bzl`:
 SUPPORTED_VERSIONS = {
     "3.39": "3.39.5",
     "3.40": "3.40.1.2",
+    "4.0": "4.0.1",
 }
 _RULES_VERSION = "$Format:%(describe:tags=true)$"
 RULES_VERSION = "0.0.0" if _RULES_VERSION.startswith("$Format") else _RULES_VERSION.replace("v", "", 1)

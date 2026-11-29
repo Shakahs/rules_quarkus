@@ -1,0 +1,19 @@
+load("@rules_java//java:java_library.bzl", "java_library")
+load("@rules_quarkus//quarkus:defs.bzl", "quarkus_app")
+
+java_library(
+    name = "lib",
+    srcs = ["src/main/java/org/acme/GreetingResource.java"],
+    deps = ["@maven//:jakarta_ws_rs_jakarta_ws_rs_api"],
+    runtime_deps = [
+        "@maven//:io_quarkus_quarkus_arc",
+        "@maven//:io_quarkus_quarkus_rest",
+    ],
+)
+
+quarkus_app(
+    name = "helloworld",
+    dev_build_args = ["--remote_download_outputs=toplevel"],
+    version = "1.0.0",
+    deps = [":lib"],
+)

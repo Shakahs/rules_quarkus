@@ -6,6 +6,7 @@
 SUPPORTED_VERSIONS = {
     "3.39": "3.39.5",
     "3.40": "3.40.1.2",
+    "4.0": "4.0.1",
 }
 
 # Source archives used to compile the dependency-directory indexing correction.
@@ -13,6 +14,7 @@ SUPPORTED_VERSIONS = {
 CORE_DEPLOYMENT_SOURCES_SHA256 = {
     "3.39.5": "3f19a9ff67df49f38a74f4d182bfd779a9141315321f467bb9d6994c9e005d0a",
     "3.40.1.2": "42922493682ca50d0e10c6fc1c4d2ae3037ca0da4adb7a0228bd68c6c72263e1",
+    "4.0.1": "6be5a7a60c4c0e14e55357c5e2cb7d03f8fb3740a200df3af3eba9d720230f91",
 }
 
 # Version of rules_quarkus itself — must match the version in MODULE.bazel.

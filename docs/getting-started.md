@@ -41,9 +41,9 @@ use_repo(maven, "maven")
 
 Run `bazel run @maven//:pin` to generate the `maven_install.json` lock file.
 
-> **Supported versions**: You must use exactly `3.39.5` or `3.40.1.2`. These are the only supported patch versions.
+> **Supported versions**: You must use exactly `3.39.5`, `3.40.1.2`, or `4.0.1`.
 >
-> **Known limitation**: a single Bazel workspace can configure only one `quarkus.toolchain()` today. You can choose `3.39.5` or `3.40.1.2` per workspace, but you cannot build different Quarkus minor versions side by side in the same workspace yet.
+> **Known limitation**: a single Bazel workspace can configure only one `quarkus.toolchain()` today; you cannot build different Quarkus versions side by side in the same workspace yet.
 
 ## 3. Configure the Quarkus Toolchain
 
@@ -74,7 +74,7 @@ different `MODULE.bazel` configurations.
 
 | Attribute | Default | Description |
 |---|---|---|
-| `quarkus_version` | (required) | Quarkus version: `"3.39.5"` or `"3.40.1.2"` |
+| `quarkus_version` | (required) | Quarkus version: `"3.39.5"`, `"3.40.1.2"`, or `"4.0.1"` |
 | `lock_file` | (required) | rules_jvm_external v3 `maven_install.json`: the only source of artifacts, versions, and the dependency graph |
 | `build_time_artifacts` | `[]` | Artifacts added to `maven.install` only because Quarkus descriptors name them (deployment artifacts, conditional dependencies, the dev-mode bootstrap), as `groupId:artifactId` or `groupId:artifactId:version`. Repository setup fails on an entry the lock lacks or no descriptor names |
 | `artifact_repositories` | Maven Central | Maven repositories holding every artifact in `lock_file` |

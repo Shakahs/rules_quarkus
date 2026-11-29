@@ -321,11 +321,33 @@ class DevSessionTest {
 
   @Test
   void structureIdentity_changesWithTheNamesOfReloadableDependencyFilesOnly() {
+    var application =
+        new BazelApplicationModel.Node(
+            "app",
+            BazelApplicationModel.NodeKind.APPLICATION,
+            new BazelApplicationModel.ArtifactCoordinates("test", "app", "", "jar", "1.0"),
+            List.of("bazel-out/bin/app"),
+            List.of(new BazelApplicationModel.DependencyEdge(
+                "web", BazelApplicationModel.DependencyRelation.DEPS,
+                BazelApplicationModel.DependencyScope.COMPILE, false, List.of())),
+            new BazelApplicationModel.ClasspathFacts(false, true, false, false, false, false, false),
+            "app", "//:app");
     var model =
-        model(
+        new BazelApplicationModel(
+            BazelApplicationModel.SCHEMA_VERSION,
+            new BazelApplicationModel.Producer("test", "1"),
+            com.clementguillot.quarkifier.QuarkifierVersionProvider.targetedQuarkusVersion(),
+            BazelApplicationModel.Mode.DEV,
+            "app",
             List.of(
-                node("app", "jar", false, "app", List.of("bazel-out/bin/app")),
-                node("web", "jar", true, "web", List.of("bazel-out/bin/web"))));
+                application,
+                node("web", "jar", true, "web", List.of("bazel-out/bin/web"))),
+            List.of(
+                new BazelApplicationModel.WorkspaceModule("app", "//:app", ".", ".", "BUILD.bazel",
+                    List.of(), List.of("web"), List.of(), List.of(), List.of(), null),
+                new BazelApplicationModel.WorkspaceModule("web", "//:web", ".", ".", "BUILD.bazel",
+                    List.of(), List.of(), List.of(), List.of(), List.of(), null)),
+            new BazelApplicationModel.Platform(List.of(), Map.of(), List.of()));
     var modules = DevSession.sessionModuleDeclarations(model, null);
     String original =
         ResidentTestRuntimeSession.structureIdentity(
