@@ -81,6 +81,16 @@ terminated and starts cold, because its application connected to and migrated
 the service that was replaced. The launcher logs each discarded container with
 its state, and each discarded data directory.
 
+After `compose up`, the launcher waits for each service's readiness line (its
+`io.quarkus.devservices.compose.wait_for.logs` label) before it synchronizes the
+runtime's runfiles. That copy runs on every processor, and a database still
+starting beside it can miss its own startup deadlines: SQL Server exits with
+"Failed to load LSA", and Quarkus, finding no running Compose service, starts
+plain containers of its own without the prebaked databases. A failed Compose
+startup stops the launcher before synchronization. The readiness scan includes
+stopped containers. A service that exits during startup or whose log ends
+without its readiness line fails the action and prints its container log.
+
 ## Evidence
 
 Every resident test writes `runtime-reuse.txt` and the declared

@@ -176,14 +176,25 @@ start_dev_services() {
     fi
   fi
   log_dev_services_phase "Compose project starting: $RULES_QUARKUS_COMPOSE_PROJECT"
-  docker compose "${DEV_SERVICES_COMPOSE_ARGUMENTS[@]}" up --detach --wait "${pull_arguments[@]}" </dev/null
-  log_dev_services_phase "Compose project running: $RULES_QUARKUS_COMPOSE_PROJECT"
+  local startup_status=0
+  docker compose "${DEV_SERVICES_COMPOSE_ARGUMENTS[@]}" up --detach --wait "${pull_arguments[@]}" </dev/null || startup_status=$?
+  if [ "$startup_status" -ne 0 ]; then
+    log_dev_services_phase "ERROR: Compose project $RULES_QUARKUS_COMPOSE_PROJECT failed to start (exit $startup_status)"
+    save_dev_service_logs
+    return "$startup_status"
+  fi
   if [ "$start_mode" = retained ]; then
     local container
     for container in $(docker compose "${DEV_SERVICES_COMPOSE_ARGUMENTS[@]}" ps --quiet </dev/null); do
       docker inspect --format 'retained service: {{index .Config.Labels "com.docker.compose.service"}} container={{.Id}} started_at={{.State.StartedAt}}' "$container"
     done
+    # The runtime's runfiles synchronization that follows copies about a gigabyte on every
+    # processor; a database still starting beside it can miss its own startup deadlines (SQL
+    # Server's "Failed to load LSA" exit) and leave Quarkus starting containers of its own in its
+    # place. Services are ready before the copy begins, and a service that dies fails the action.
+    await_dev_service_readiness_logs || return $?
   fi
+  log_dev_services_phase "Compose project running: $RULES_QUARKUS_COMPOSE_PROJECT"
 }
 
 # A retained service is reused only while it is the one an earlier action left running: its
@@ -251,26 +262,41 @@ save_dev_service_logs() {
   done
 }
 
-# Waits for each running service's readiness line: the regular expression its
-# io.quarkus.devservices.compose.wait_for.logs label names, which a whole line of its log matches,
-# as Quarkus waits for it before an application starts: `up --wait` returns as soon as a service
-# without a healthcheck is running. A service whose log ends without the line fails.
+# Checks Compose services, including containers that have already stopped. For services with an
+# io.quarkus.devservices.compose.wait_for.logs label, waits for a whole line matching the label's
+# regular expression. `up --wait` can return as soon as a service without a healthcheck is running.
 await_dev_service_readiness_logs() {
-  local container pattern service log_stream log_stream_pid
-  for container in $(docker compose "${DEV_SERVICES_COMPOSE_ARGUMENTS[@]}" ps --quiet </dev/null); do
-    pattern=$(docker inspect --format '{{index .Config.Labels "io.quarkus.devservices.compose.wait_for.logs"}}' "$container")
-    if [ -z "$pattern" ]; then
-      continue
+  local containers container pattern service status log_stream log_stream_pid matched
+  containers=$(docker compose "${DEV_SERVICES_COMPOSE_ARGUMENTS[@]}" ps --all --quiet --orphans=false </dev/null) || return $?
+  for container in $containers; do
+    service=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.service"}}' "$container") || return $?
+    pattern=$(docker inspect --format '{{index .Config.Labels "io.quarkus.devservices.compose.wait_for.logs"}}' "$container") || return $?
+    if [ -n "$pattern" ]; then
+      log_dev_services_phase "waiting for $service to log a line matching $pattern"
+      # The follower is the process substitution's own process, so the wait can stop it.
+      exec {log_stream}< <(exec docker logs --follow "$container" 2>&1 </dev/null)
+      log_stream_pid=$!
+      matched=true
+      grep --max-count=1 --extended-regexp --line-regexp -- "$pattern" <&"$log_stream" || matched=false
+      kill "$log_stream_pid" 2>/dev/null || true
+      exec {log_stream}<&-
+      if [ "$matched" = false ]; then
+        log_dev_services_phase "ERROR: $service's log ended without a line matching $pattern"
+        docker logs "$container" </dev/null || true
+        save_dev_service_logs
+        return 1
+      fi
     fi
-    service=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.service"}}' "$container")
-    log_dev_services_phase "waiting for $service to log a line matching $pattern"
-    # The follower is the process substitution's own process, so the wait can stop it.
-    exec {log_stream}< <(exec docker logs --follow "$container" 2>&1 </dev/null)
-    log_stream_pid=$!
-    grep --max-count=1 --extended-regexp --line-regexp "$pattern" <&"$log_stream"
-    kill "$log_stream_pid" 2>/dev/null || true
-    exec {log_stream}<&-
-    log_dev_services_phase "$service ready"
+    status=$(docker inspect --format '{{.State.Status}}' "$container") || return $?
+    if [ "$status" != running ]; then
+      log_dev_services_phase "ERROR: $service stopped before the runtime was ready (state $status)"
+      docker logs "$container" </dev/null || true
+      save_dev_service_logs
+      return 1
+    fi
+    if [ -n "$pattern" ]; then
+      log_dev_services_phase "$service ready"
+    fi
   done
 }
 
