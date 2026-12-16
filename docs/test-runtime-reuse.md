@@ -81,6 +81,14 @@ terminated and starts cold, because its application connected to and migrated
 the service that was replaced. The launcher logs each discarded container with
 its state, and each discarded data directory.
 
+A container judged reusable can still stop as the action starts: a runner
+resumed from a snapshot can stall a retained SQL Server long enough for its own
+scheduler watchdog to abort it (the non-yielding scheduler assertion in
+`sosschedmon.cpp`). When the services then fail to become ready and a retained
+container has stopped, that container and its data are discarded the same way
+and the project is started once more from fresh prebaked data. A second failure
+fails the action.
+
 After `compose up`, the launcher waits for each service's readiness line (its
 `io.quarkus.devservices.compose.wait_for.logs` label) before it synchronizes the
 runtime's runfiles. That copy runs on every processor, and a database still
@@ -88,8 +96,18 @@ starting beside it can miss its own startup deadlines: SQL Server exits with
 "Failed to load LSA", and Quarkus, finding no running Compose service, starts
 plain containers of its own without the prebaked databases. A failed Compose
 startup stops the launcher before synchronization. The readiness scan includes
-stopped containers. A service that exits during startup or whose log ends
-without its readiness line fails the action and prints its container log.
+stopped containers.
+
+A machine resumed from a snapshot in BuildBuddy's cache fetches each page of its
+memory the first time it is touched. On such a machine the guest kernel's share
+of a cold SQL Server start measured 15-45 s, against about 5 s of the server's
+own work, and the server sometimes exits at its loader's deadline ("Failed to
+load LSA") before it opens a database file. A service that exits before its
+readiness line is therefore started once more with `docker start`, keeping its
+data; that start is not a restart policy's restart, so later actions still
+reuse the container. A service that exits again, or whose log ends without its
+readiness line while it is still running, fails the action and prints its
+container log.
 
 ## Evidence
 

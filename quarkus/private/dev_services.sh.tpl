@@ -142,16 +142,41 @@ start_dev_services() {
     return 0
   fi
   local profile
-  local pull_arguments=()
-  if [ -n "$DEV_SERVICES_CONTAINER_STORE" ]; then
-    pull_arguments=(--pull never)
-  fi
   DEV_SERVICES_COMPOSE_ARGUMENTS=(--project-name "$RULES_QUARKUS_COMPOSE_PROJECT" --file "$RUNFILES_DIR/$DEV_SERVICES_COMPOSE_FILE")
   for profile in "${DEV_SERVICES_COMPOSE_PROFILES[@]}"; do
     DEV_SERVICES_COMPOSE_ARGUMENTS+=(--profile "$profile")
   done
   if [ "$start_mode" = retained ]; then
     discard_unusable_retained_services
+    local replaced="${RETAINED_DEV_SERVICES_REPLACED:-false}" startup_status=0
+    start_dev_services_compose_project retained || startup_status=$?
+    if [ "$startup_status" -ne 0 ]; then
+      # A machine resumed from a snapshot can stall a server it retained running long enough for the
+      # server's own watchdog to abort it (SQL Server's non-yielding scheduler assertion) as the action
+      # starts, after it was judged reusable. It is discarded as any crashed server is, and the project
+      # is started once more from this action's prebaked data.
+      discard_unusable_retained_services
+      if [ "${RETAINED_DEV_SERVICES_REPLACED:-false}" != true ]; then
+        return "$startup_status"
+      fi
+      log_dev_services_phase "a retained service stopped as the action started; starting the project anew"
+      start_dev_services_compose_project retained || return $?
+    fi
+    if [ "$replaced" = true ]; then
+      RETAINED_DEV_SERVICES_REPLACED=true
+    fi
+    export RETAINED_DEV_SERVICES_REPLACED
+    return 0
+  fi
+  start_dev_services_compose_project
+}
+
+# Starts the Compose project on the prebaked data and, retained, waits until every service is ready.
+start_dev_services_compose_project() {
+  local start_mode="${1:-}"
+  local pull_arguments=()
+  if [ -n "$DEV_SERVICES_CONTAINER_STORE" ]; then
+    pull_arguments=(--pull never)
   fi
   if [ "${#PREBAKED_SERVICES[@]}" -gt 0 ]; then
     if [ "$start_mode" = retained ]; then
@@ -170,7 +195,9 @@ start_dev_services() {
         fi
         export "RULES_QUARKUS_PREBAKED_SERVICE_DATA_$index=$directory"
       done
-      DEV_SERVICES_COMPOSE_ARGUMENTS+=(--file "$RUNFILES_DIR/$PREBAKED_SERVICE_DATA_COMPOSE_FILE")
+      if [[ " ${DEV_SERVICES_COMPOSE_ARGUMENTS[*]} " != *" $RUNFILES_DIR/$PREBAKED_SERVICE_DATA_COMPOSE_FILE "* ]]; then
+        DEV_SERVICES_COMPOSE_ARGUMENTS+=(--file "$RUNFILES_DIR/$PREBAKED_SERVICE_DATA_COMPOSE_FILE")
+      fi
     else
       mount_prebaked_service_data
     fi
@@ -191,7 +218,8 @@ start_dev_services() {
     # The runtime's runfiles synchronization that follows copies about a gigabyte on every
     # processor; a database still starting beside it can miss its own startup deadlines (SQL
     # Server's "Failed to load LSA" exit) and leave Quarkus starting containers of its own in its
-    # place. Services are ready before the copy begins, and a service that dies fails the action.
+    # place. Services are ready before the copy begins. A service that exits before it is ready is
+    # started once more, and one that exits again, or dies after it is ready, fails this start.
     await_dev_service_readiness_logs || return $?
   fi
   log_dev_services_phase "Compose project running: $RULES_QUARKUS_COMPOSE_PROJECT"
@@ -266,20 +294,34 @@ save_dev_service_logs() {
 # io.quarkus.devservices.compose.wait_for.logs label, waits for a whole line matching the label's
 # regular expression. `up --wait` can return as soon as a service without a healthcheck is running.
 await_dev_service_readiness_logs() {
-  local containers container pattern service status log_stream log_stream_pid matched
+  local containers container pattern service status log_stream log_stream_pid matched attempt
   containers=$(docker compose "${DEV_SERVICES_COMPOSE_ARGUMENTS[@]}" ps --all --quiet --orphans=false </dev/null) || return $?
   for container in $containers; do
     service=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.service"}}' "$container") || return $?
     pattern=$(docker inspect --format '{{index .Config.Labels "io.quarkus.devservices.compose.wait_for.logs"}}' "$container") || return $?
     if [ -n "$pattern" ]; then
-      log_dev_services_phase "waiting for $service to log a line matching $pattern"
-      # The follower is the process substitution's own process, so the wait can stop it.
-      exec {log_stream}< <(exec docker logs --follow "$container" 2>&1 </dev/null)
-      log_stream_pid=$!
-      matched=true
-      grep --max-count=1 --extended-regexp --line-regexp -- "$pattern" <&"$log_stream" || matched=false
-      kill "$log_stream_pid" 2>/dev/null || true
-      exec {log_stream}<&-
+      for attempt in first last; do
+        log_dev_services_phase "waiting for $service to log a line matching $pattern"
+        # The follower is the process substitution's own process, so the wait can stop it.
+        exec {log_stream}< <(exec docker logs --follow "$container" 2>&1 </dev/null)
+        log_stream_pid=$!
+        matched=true
+        grep --max-count=1 --extended-regexp --line-regexp -- "$pattern" <&"$log_stream" || matched=false
+        kill "$log_stream_pid" 2>/dev/null || true
+        exec {log_stream}<&-
+        status=$(docker inspect --format '{{.State.Status}} exit={{.State.ExitCode}}' "$container") || return $?
+        if [ "$matched" = true ] || [ "$attempt" = last ] || [ "${status%% *}" != exited ]; then
+          break
+        fi
+        # A machine resumed from a snapshot in BuildBuddy's cache fetches each page of its memory the first time
+        # it is touched, which made the guest kernel's share of a cold SQL Server start 15-45 s, against about
+        # 5 s of the server's own work, and the server sometimes exits at its own loader's deadline ("Failed to
+        # load LSA") before it opens a database file. Started again, its memory is already there. The container
+        # is started once more, keeping its data; `docker start` is not a restart policy's restart, so a later
+        # action still reuses it.
+        log_dev_services_phase "$service exited before it was ready ($status); starting it once more"
+        docker start "$container" >/dev/null </dev/null || return $?
+      done
       if [ "$matched" = false ]; then
         log_dev_services_phase "ERROR: $service's log ended without a line matching $pattern"
         docker logs "$container" </dev/null || true

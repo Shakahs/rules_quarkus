@@ -20,7 +20,9 @@ if [ "$1" = stop ]; then
       rm "$runtime_directory/$daemon.pid"
     fi
   done
+  metadata_device=$(findmnt --noheadings --output SOURCE --target /var/lib/containerd)
   umount /var/lib/containerd
+  losetup --detach "$metadata_device"
   umount "$image_directory"
   log_runtime_phase 'Containerd metadata and compressed image inputs unmounted'
   exit 0
@@ -39,8 +41,35 @@ if mountpoint -q /var/lib/containerd; then
   exit 0
 fi
 mkdir -p "$runtime_directory" /var/lib/containerd "$image_directory" /var/log/quarkus-container-runtime
-mount -t squashfs -o loop,ro "$container_store" "$image_directory"
-mount -t ext4 -o loop "$container_metadata" /var/lib/containerd
+# A refused mount names only its device; the loop devices, mounts and kernel log say what holds it.
+report_refused_mount() {
+  local status=$?
+  echo "Mounting the container store failed (exit $status). Loop devices:" >&2
+  losetup --list --output NAME,BACK-FILE,BACK-INO,AUTOCLEAR,RO >&2 || true
+  echo 'Mounts:' >&2
+  findmnt --list --output TARGET,SOURCE,FSTYPE,OPTIONS >&2 || true
+  echo 'Backing files:' >&2
+  stat --dereference --format '%n inode=%i size=%s' "$container_store" "$container_metadata" >&2 || true
+  echo 'Kernel log:' >&2
+  dmesg | tail -n 40 >&2 || true
+  exit "$status"
+}
+# A start that failed after mounting the images leaves them mounted without the metadata, and a recycled runner's
+# snapshot keeps that state: the images this store holds are used as they are mounted, any others unmounted.
+if mountpoint -q "$image_directory"; then
+  image_device=$(findmnt --noheadings --output SOURCE --target "$image_directory")
+  if [ "$(cat "/sys/class/block/${image_device##*/}/loop/backing_file")" != "$container_store" ]; then
+    umount "$image_directory"
+  fi
+fi
+if ! mountpoint -q "$image_directory"; then
+  mount -t squashfs -o loop,ro "$container_store" "$image_directory" || report_refused_mount
+fi
+# The kernel refuses a writable mount of a block device another writer holds open, and `mount -o loop` holds the
+# loop device it sets up open for writing while it mounts it. losetup closes the device before the mount opens it;
+# `stop` detaches it after unmounting.
+metadata_device=$(losetup --find --show "$container_metadata") || report_refused_mount
+mount -t ext4 "$metadata_device" /var/lib/containerd || report_refused_mount
 log_runtime_phase "Compressed image filesystem mounted directly: $container_store -> $image_directory (SquashFS/zstd)"
 log_runtime_phase "Writable containerd metadata mounted directly: $container_metadata -> /var/lib/containerd"
 cat >"$runtime_directory/containerd.toml" <<'EOF'
