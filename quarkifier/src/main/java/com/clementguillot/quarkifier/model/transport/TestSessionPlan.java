@@ -6,8 +6,8 @@ import java.nio.file.Path;
 import java.util.List;
 
 /**
- * What model assembly computes for a test action's request to the resident Quarkus test-mode
- * runtime, from the action's model, its test classes and its staged files: the identity of the
+ * What {@code plan-test-session} computes for a test action's request to the resident Quarkus
+ * test-mode runtime, from its suite's model, its test classes and its staged files: the identity of the
  * session's structure and the session's dev modules. An action whose session the runtime already
  * runs reads neither its application model nor its test targets' class files.
  *

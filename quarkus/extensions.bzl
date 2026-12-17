@@ -509,7 +509,7 @@ load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_dev_services.bz
 load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_extension_impl.bzl", "quarkus_extension_runtime_rule")
 load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_native_app_impl.bzl", "quarkus_native_app_rule")
 load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_native_container_app_impl.bzl", "quarkus_native_container_app_rule")
-load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_test_impl.bzl", _quarkus_integration_test = "quarkus_integration_test", _quarkus_test = "quarkus_test", _quarkus_test_classes_directory = "quarkus_test_classes_directory")
+load("@com_clementguillot_rules_quarkus//quarkus/private:quarkus_test_impl.bzl", _quarkus_integration_test = "quarkus_integration_test", _quarkus_test = "quarkus_test", _quarkus_test_classes_directory = "quarkus_test_classes_directory", _quarkus_test_model = "quarkus_test_model")
 load("@com_clementguillot_rules_quarkus//quarkus/private:versions.bzl", "DEFAULT_NATIVE_BUILDER_IMAGE")
 load("@rules_java//java:java_library.bzl", "java_library")
 
@@ -889,6 +889,48 @@ def quarkus_test(name, srcs = None, deps = None, test_packages = None, test_clas
         platform_properties = _PLATFORM_PROPERTIES,
         runtime_catalog = _RUNTIME_CATALOG,
         **prepared.kwargs
+    )
+
+def quarkus_test_model(name, deps, test_application = None, reuse_runtime = False, exec_properties = None, **kwargs):
+    \"\"\"Assembles once the TEST model that a suite's quarkus_test targets share.
+
+    Each quarkus_test of the same deps and test_application names it as its `test_model`, and
+    assembles no model of its own: it plans only its own session.
+
+    Args:
+        name: The model target.
+        deps: The suite's quarkus_test deps, in the same order.
+        test_application: The suite's application under test.
+        reuse_runtime: Whether the suite's tests keep a resident runtime: the model then carries
+            the runtime files they share.
+        exec_properties: Where the remote executor runs the assembly.
+        **kwargs: Common rule attributes, such as `testonly` and `visibility`.
+    \"\"\"
+    execution_properties = dict(exec_properties or {{}})
+    if reuse_runtime:
+        execution_properties["model_assembly.preserve-workspace"] = "true"
+        execution_properties["model_assembly.clean-workspace-inputs"] = "*"
+        execution_properties["model_assembly.enable-vfs"] = "false"
+    _quarkus_test_model(
+        name = name,
+        quarkus_version = _QUARKUS_VERSION,
+        quarkifier_tool = _QUARKIFIER_TOOL,
+        deployment_deps = _DEPLOYMENT_DEPS,
+        conditional_deps = _CONDITIONAL_DEPS,
+        conditional_catalog = _CONDITIONAL_CATALOG,
+        deployment_catalog = _DEPLOYMENT_CATALOG,
+        deployment_artifacts = _DEPLOYMENT_ARTIFACTS,
+        deps = deps,
+        model_private_deps = _TEST_INFRASTRUCTURE_DEPS,
+        platform_catalog = _PLATFORM_CATALOG,
+        platform_properties = _PLATFORM_PROPERTIES,
+        runtime_catalog = _RUNTIME_CATALOG,
+        test_application = test_application,
+        reuse_runtime = reuse_runtime,
+        guest_test_worker = "@rules_quarkus//testing:guest_test_worker",
+        core_deployment_deps = _CORE_DEPLOYMENT_DEPS,
+        exec_properties = execution_properties,
+        **kwargs
     )
 
 def quarkus_integration_test(name, app, srcs = None, deps = None, test_packages = None,

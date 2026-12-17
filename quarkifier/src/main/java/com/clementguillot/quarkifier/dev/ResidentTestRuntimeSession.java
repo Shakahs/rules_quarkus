@@ -248,7 +248,8 @@ public final class ResidentTestRuntimeSession {
    * synchronization that did not finish leaves no record, and the next one copies every file.
    *
    * @param stagedFileDigests the file holding the runfiles path and digest of every file to stage
-   *     that is no dev module's (AssembleModelCommand's {@code --runtime-staged-file-digests-output})
+   *     that is no dev module's (PlanTestSessionCommand's {@code
+   *     --runtime-staged-file-digests-output})
    * @param devModules the session's dev modules ({@link #stagedDevModules})
    */
   public static void synchronizeRuntimeRunfiles(
@@ -563,10 +564,10 @@ public final class ResidentTestRuntimeSession {
   /**
    * Each path of the model's nodes that is not a dev module, mapped to the runtime's staged copy of
    * the file this action holds it in. The action's staged files hold exactly these files
-   * (AssembleModelCommand), synchronized before the session is prepared, so the copies are the same
-   * files. The action's artifact paths hold more than the nodes do, such as the jars of workspace
-   * libraries whose nodes are their class directories; neither the staged files nor the model
-   * covers those.
+   * (AssembleModelCommand, PlanTestSessionCommand), synchronized before the session is prepared,
+   * so the copies are the same files. The action's artifact paths hold more than the nodes do,
+   * such as the jars of workspace libraries whose nodes are their class directories; neither the
+   * staged files nor the model covers those.
    */
   private static Map<String, Path> runtimeArtifactPaths(
       ActionInputs inputs, BazelApplicationModel model, List<DevSession.Module> modules)

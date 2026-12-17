@@ -48,8 +48,19 @@ JVM or container must not hold files on that device.
 
 Bazel model assembly uses upstream persistent-worker input digests to produce
 the runtime identity, session plan and file-digest manifests. The identity covers
-the configured JDK, JVM flags, worker and system classpath. The resident runtime
-stages files on the guest's root disk outside the workspace, copying only
+the configured JDK, JVM flags, worker and system classpath, and nothing else: it
+names no suite or target, so tests of any suite with the same JVM share a runtime.
+
+The tests of one suite share their deps and application under test, so a
+`quarkus_test_model` assembles their TEST model once (`assemble-model`), with
+the identity's entries, the staged file digests and the dev module digests they
+share. Each test names it as its `test_model` and runs only `plan-test-session`:
+its action reads the suite's files, the test's JVM configuration and the test's
+data, adds the configuration to the identity's entries and the data's digests to
+the staged files', and selects the test's classes from the dev module digests.
+The identity is the one hash it would be if one action computed it whole.
+
+The resident runtime stages files on the guest's root disk outside the workspace, copying only
 changed digests. That disk outlives each action and is saved with the VM
 snapshot, so staged files stay out of guest memory and memory snapshots.
 Session generations hard-link their staged classes. No runtime file is rehashed.

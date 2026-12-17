@@ -308,41 +308,26 @@ public final class DevSession {
    * them. The structure stays the suite's: {@link ResidentTestRuntimeSession#structureIdentity} names the
    * test classes once, however many test targets they come from.
    *
+   * <p>The test targets' class files are known by path alone: {@code moduleFiles} lists every
+   * file below the model's dev modules, as the dev module digests do, so nothing is read.
+   *
    * @param testModel the action's TEST model
    * @param testClasses the fully qualified names of the classes the action runs
-   * @param artifactPaths each model artifact path to the file holding it here
-   * @throws IOException if a test output directory cannot be resolved, or no test target holds one
-   *     of {@code testClasses}
+   * @param moduleFiles the model path of every file below one of the model's dev modules
+   * @throws IOException if no test target holds one of {@code testClasses}
    */
   public static BazelApplicationModel selectTestClassOutputs(
-      BazelApplicationModel testModel,
-      Collection<String> testClasses,
-      Map<String, Path> artifactPaths)
+      BazelApplicationModel testModel, Collection<String> testClasses, Set<String> moduleFiles)
       throws IOException {
-    // Each test target's class file of each selected class is looked for on a virtual thread of
-    // its own.
-    var candidates = new ArrayList<TestClassFile>();
-    for (String output : testOutputDirectories(testModel)) {
-      Path classes = artifactPaths.getOrDefault(output, Path.of(output));
-      for (String testClass : testClasses) {
-        candidates.add(
-            new TestClassFile(
-                output, testClass, classes.resolve(testClass.replace('.', '/') + ".class")));
-      }
-    }
-    Set<TestClassFile> heldClassFiles = ConcurrentHashMap.newKeySet();
-    VirtualThreadFileOperations.applyToEachFile(
-        candidates,
-        candidate -> {
-          if (Files.isRegularFile(candidate.file())) {
-            heldClassFiles.add(candidate);
-          }
-        });
     Set<String> unheldClasses = new LinkedHashSet<>(testClasses);
     Set<String> holdingOutputs = new HashSet<>();
-    for (TestClassFile held : heldClassFiles) {
-      unheldClasses.remove(held.testClass());
-      holdingOutputs.add(held.output());
+    for (String output : testOutputDirectories(testModel)) {
+      for (String testClass : testClasses) {
+        if (moduleFiles.contains(output + "/" + testClass.replace('.', '/') + ".class")) {
+          unheldClasses.remove(testClass);
+          holdingOutputs.add(output);
+        }
+      }
     }
     if (!unheldClasses.isEmpty()) {
       throw new IOException(
@@ -410,9 +395,6 @@ public final class DevSession {
         workspaceModules,
         testModel.platform());
   }
-
-  /** Where test target {@code output} would hold the class file of {@code testClass}. */
-  private record TestClassFile(String output, String testClass, Path file) {}
 
   /** The workspace module of {@code testModel}'s application. */
   private static String applicationWorkspaceModuleId(BazelApplicationModel testModel) {

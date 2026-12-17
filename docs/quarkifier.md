@@ -8,7 +8,9 @@ The Quarkifier (`com.clementguillot.quarkifier`) is a standalone Java tool that 
 ## CLI Interface
 
 The top-level command dispatches to `augmentation`, `assemble-model`,
-`discover-extensions`, and `enrich-extension`:
+`plan-test-session`, `discover-extensions`, and `enrich-extension`.
+`plan-test-session` completes one test's resident runtime files from its suite's
+assembled model ([test runtime reuse](test-runtime-reuse.md)):
 
 ```
 java -jar quarkifier_<minor>_deploy.jar [--help] [--version] <command>

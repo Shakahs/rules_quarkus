@@ -4,7 +4,6 @@ import com.clementguillot.quarkifier.model.transport.BazelApplicationModel;
 import com.clementguillot.quarkifier.model.transport.BazelApplicationModelAssembler;
 import com.clementguillot.quarkifier.dev.DevModeLauncher;
 import com.clementguillot.quarkifier.dev.DevSession;
-import com.clementguillot.quarkifier.dev.ResidentTestRuntimeSession;
 import com.clementguillot.quarkifier.file.TabSeparatedManifestReader;
 import com.clementguillot.quarkifier.file.VirtualThreadFileOperations;
 import com.clementguillot.quarkifier.model.ExplicitApplicationModelBuilder;
@@ -12,8 +11,6 @@ import com.clementguillot.quarkifier.model.transport.BazelApplicationModelExcept
 import com.clementguillot.quarkifier.model.transport.BazelApplicationModelWriter;
 import com.clementguillot.quarkifier.model.transport.BazelModelInputReader;
 import com.clementguillot.quarkifier.model.transport.BazelModelInputs.TargetFragment;
-import com.clementguillot.quarkifier.model.transport.DevModuleDeclaration;
-import com.clementguillot.quarkifier.model.transport.TestSessionPlan;
 import com.google.devtools.build.lib.worker.WorkerProtocol.Input;
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -31,7 +28,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.StructuredTaskScope;
-import java.util.concurrent.StructuredTaskScope.Subtask;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Option;
 
@@ -151,7 +147,11 @@ public final class AssembleModelCommand implements Callable<Integer> {
   @Option(names = "--output", required = true)
   private Path output;
 
-  @Option(names = "--runtime-key-output", description = "Runtime key from Bazel worker input digests.")
+  @Option(
+      names = "--runtime-key-entries-output",
+      description =
+          "The runtime key's entries a suite's tests share, from Bazel worker input digests"
+              + " (BazelRuntimeKey.runtimeKeyEntries).")
   private Path runtimeKeyOutput;
 
   @Option(
@@ -197,19 +197,6 @@ public final class AssembleModelCommand implements Callable<Integer> {
               + " class path order.")
   private Path runtimeClassPathOutput;
 
-  @Option(
-      names = "--test-session-plan-output",
-      description =
-          "Where the test-mode session's structure identity and dev modules are written"
-              + " (TestSessionPlan).")
-  private Path testSessionPlanOutput;
-
-  @Option(
-      names = "--test-classes",
-      split = ",",
-      description = "The fully qualified names of the classes the test action runs.")
-  private List<String> testClasses = List.of();
-
   private List<Input> inputDigests = List.of();
 
   public void setInputDigests(List<Input> inputs) {
@@ -230,22 +217,15 @@ public final class AssembleModelCommand implements Callable<Integer> {
             || runtimeStagedInputs == null
             || runtimeModelInputs == null
             || runtimeStagedFileDigestsOutput == null
+            || runtimeClassPathOutput == null
+            || devModuleDigestsOutput == null
             || workspaceName == null
             || workspaceName.isBlank())) {
       throw new IOException(
-          "--runtime-key-output requires --runtime-key-inputs,"
+          "--runtime-key-entries-output requires --runtime-key-inputs,"
               + " --runtime-core-deployment-classpath, --runtime-staged-inputs,"
-              + " --runtime-model-inputs, --runtime-staged-file-digests-output and"
-              + " --workspace-name");
-    }
-    if ((testSessionPlanOutput != null) != (runtimeKeyOutput != null)
-        || (runtimeClassPathOutput != null) != (runtimeKeyOutput != null)) {
-      throw new IOException(
-          "--test-session-plan-output, --runtime-class-path-output and --runtime-key-output are"
-              + " given together");
-    }
-    if (testSessionPlanOutput != null && testClasses.isEmpty()) {
-      throw new IOException("--test-session-plan-output requires --test-classes");
+              + " --runtime-model-inputs, --runtime-staged-file-digests-output,"
+              + " --runtime-class-path-output, --dev-module-digests-output and --workspace-name");
     }
     BazelApplicationModel model;
     RuntimeKeyManifests runtimeKeyManifests = null;
@@ -344,14 +324,12 @@ public final class AssembleModelCommand implements Callable<Integer> {
               writeRuntimeFiles(model, keyManifests, runtimeArtifacts);
               return null;
             });
-        if (devModuleDigestsOutput != null) {
-          outputWrites.fork(
-              () ->
-                  Files.write(
-                      devModuleDigestsOutput,
-                      BazelRuntimeKey.moduleFileDigests(inputDigests, DevSession.modulePaths(model)),
-                      StandardCharsets.UTF_8));
-        }
+        outputWrites.fork(
+            () ->
+                Files.write(
+                    devModuleDigestsOutput,
+                    BazelRuntimeKey.moduleFileDigests(inputDigests, DevSession.modulePaths(model)),
+                    StandardCharsets.UTF_8));
       }
       VirtualThreadFileOperations.joinFileOperations(outputWrites);
     }
@@ -430,32 +408,21 @@ public final class AssembleModelCommand implements Callable<Integer> {
   }
 
   /**
-   * Writes the runtime's files: its key, its system class path, its staged file digests and the
-   * test action's session plan.
+   * Writes the suite's runtime files: its key entries, its system class path and its staged file
+   * digests, which each test's {@code plan-test-session} completes with the test's own JVM
+   * configuration and data ({@link PlanTestSessionCommand}).
    *
-   * <p>The runtime keeps its JVM, so the key covers what the JVM keeps: its JDK, its flags (the
-   * configuration) and its system class path, the runtime jar's (ResidentTestRuntimeSession). The session
-   * reads every other staged file, and a change to one starts a new session in the same JVM. The
-   * runtime stages the jars of its system class path, and of the core deployment jars only those:
-   * one the application's own copy replaces is never read.
-   *
-   * <p>The system class path is computed while the test targets' class files are looked for, and
-   * the files are then written at once.
+   * <p>The runtime keeps its JVM, so the key covers what the JVM keeps: its JDK, its flags (each
+   * test's configuration) and its system class path, the runtime jar's
+   * (ResidentTestRuntimeSession). The session reads every other staged file, and a change to one
+   * starts a new session in the same JVM. The runtime stages the jars of its system class path,
+   * and of the core deployment jars only those: one the application's own copy replaces is never
+   * read.
    */
   private void writeRuntimeFiles(
       BazelApplicationModel model, RuntimeKeyManifests manifests, RuntimeArtifacts artifacts)
       throws IOException {
-    List<Map.Entry<String, String>> systemClassPath;
-    BazelApplicationModel sessionModel;
-    try (var runtimeInputs = StructuredTaskScope.open()) {
-      Subtask<List<Map.Entry<String, String>>> systemClassPathComputation =
-          runtimeInputs.fork(() -> systemClassPathMappings(model, artifacts));
-      Subtask<BazelApplicationModel> testClassSelection =
-          runtimeInputs.fork(() -> DevSession.selectTestClassOutputs(model, testClasses, Map.of()));
-      VirtualThreadFileOperations.joinFileOperations(runtimeInputs);
-      systemClassPath = systemClassPathComputation.get();
-      sessionModel = testClassSelection.get();
-    }
+    List<Map.Entry<String, String>> systemClassPath = systemClassPathMappings(model, artifacts);
     var keyed = new HashMap<>(manifests.keyInputs());
     var staged = new HashMap<>(artifacts.staged());
     for (Map.Entry<String, String> jar : systemClassPath) {
@@ -465,8 +432,10 @@ public final class AssembleModelCommand implements Callable<Integer> {
     try (var runtimeOutputs = StructuredTaskScope.open()) {
       runtimeOutputs.fork(
           () ->
-              Files.writeString(
-                  runtimeKeyOutput, BazelRuntimeKey.calculateRuntimeKey(inputDigests, keyed) + "\n"));
+              Files.write(
+                  runtimeKeyOutput,
+                  BazelRuntimeKey.runtimeKeyEntries(inputDigests, keyed),
+                  StandardCharsets.UTF_8));
       runtimeOutputs.fork(
           () ->
               Files.write(
@@ -476,10 +445,11 @@ public final class AssembleModelCommand implements Callable<Integer> {
                       .toList(),
                   StandardCharsets.UTF_8));
       runtimeOutputs.fork(
-          () -> {
-            writeStagedFileDigestsAndSessionPlan(sessionModel, staged);
-            return null;
-          });
+          () ->
+              Files.write(
+                  runtimeStagedFileDigestsOutput,
+                  BazelRuntimeKey.stagedFileDigests(inputDigests, staged, workspaceName),
+                  StandardCharsets.UTF_8));
       VirtualThreadFileOperations.joinFileOperations(runtimeOutputs);
     }
   }
@@ -505,40 +475,6 @@ public final class AssembleModelCommand implements Callable<Integer> {
       mappings.add(mapping);
     }
     return List.copyOf(mappings);
-  }
-
-  /**
-   * Writes the runtime's staged file digests and the test action's session plan: the dev modules
-   * of a session over {@code sessionModel}, the model with its test sources reduced to the test
-   * targets holding the test classes, and the session's structure identity, which the staged
-   * files' digests are part of (ResidentTestRuntimeSession).
-   */
-  private void writeStagedFileDigestsAndSessionPlan(
-      BazelApplicationModel sessionModel, Map<String, String> staged) throws IOException {
-    List<String> stagedFileDigests =
-        BazelRuntimeKey.stagedFileDigests(inputDigests, staged, workspaceName);
-    try (var planOutputs = StructuredTaskScope.open()) {
-      planOutputs.fork(
-          () -> Files.write(runtimeStagedFileDigestsOutput, stagedFileDigests, StandardCharsets.UTF_8));
-      planOutputs.fork(
-          () -> {
-            List<DevModuleDeclaration> modules =
-                DevSession.sessionModuleDeclarations(sessionModel, sessionModel);
-            List<String> reloadableDependencyFiles =
-                BazelRuntimeKey.moduleFiles(
-                    inputDigests, DevSession.reloadableDependencyPaths(sessionModel));
-            new TestSessionPlan(
-                    ResidentTestRuntimeSession.structureIdentity(
-                        sessionModel,
-                        modules,
-                        String.join("\n", stagedFileDigests),
-                        String.join("\n", reloadableDependencyFiles)),
-                    modules)
-                .write(testSessionPlanOutput);
-            return null;
-          });
-      VirtualThreadFileOperations.joinFileOperations(planOutputs);
-    }
   }
 
   /** The target fragments the manifest {@code file} names, each read on a virtual thread of its own. */

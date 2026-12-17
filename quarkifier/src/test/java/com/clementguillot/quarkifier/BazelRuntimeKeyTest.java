@@ -68,13 +68,42 @@ class BazelRuntimeKeyTest {
   }
 
   @Test
+  void keyATestsRuntimeAsOneKeyOverItsConfigurationAndSharedEntries() throws IOException {
+    var shared = Map.of("application", "F:absent/app.jar", "jdk", "D:absent/jdk");
+    var app = input("absent/app.jar", "application-digest");
+    var jdk = input("absent/jdk/lib/modules", "jdk-digest");
+    var configuration = input("bazel-out/bin/web/Test.runtime-configuration.json", "flags");
+    List<String> entries = BazelRuntimeKey.runtimeKeyEntries(List.of(app, jdk), shared);
+    String key = BazelRuntimeKey.configuredRuntimeKey(
+        entries, List.of(configuration), "bazel-out/bin/web/Test.runtime-configuration.json");
+    assertEquals(
+        BazelRuntimeKey.calculateRuntimeKey(
+            List.of(app, jdk, configuration),
+            Map.of(
+                "application", "F:absent/app.jar",
+                "jdk", "D:absent/jdk",
+                "@configuration", "F:bazel-out/bin/web/Test.runtime-configuration.json")),
+        key);
+    assertEquals(key, BazelRuntimeKey.configuredRuntimeKey(
+        entries,
+        List.of(input("bazel-out/bin/web/Other.runtime-configuration.json", "flags")),
+        "bazel-out/bin/web/Other.runtime-configuration.json"));
+    assertNotEquals(key, BazelRuntimeKey.configuredRuntimeKey(
+        entries,
+        List.of(input("bazel-out/bin/web/Test.runtime-configuration.json", "other-flags")),
+        "bazel-out/bin/web/Test.runtime-configuration.json"));
+    assertThrows(IOException.class, () -> BazelRuntimeKey.configuredRuntimeKey(
+        entries, List.of(configuration), "bazel-out/bin/web/Absent.runtime-configuration.json"));
+  }
+
+  @Test
   void listThePathOfEveryFileBelowAModuleAndNoOther() {
     var files = BazelRuntimeKey.moduleFiles(
         List.of(
-            input("bazel-out/bin/web.quarkus-classes/META-INF/resources/_static/app-B.js", "b"),
-            input("bazel-out/bin/web.quarkus-classes-other/my/Other.class", "other-digest"),
-            input("bazel-out/bin/web.quarkus-classes/META-INF/resources/_static/app-A.js", "a"),
-            input("external/maven/library.jar", "library-digest")),
+            "bazel-out/bin/web.quarkus-classes/META-INF/resources/_static/app-B.js",
+            "bazel-out/bin/web.quarkus-classes-other/my/Other.class",
+            "bazel-out/bin/web.quarkus-classes/META-INF/resources/_static/app-A.js",
+            "external/maven/library.jar"),
         List.of("bazel-out/bin/web.quarkus-classes"));
     assertEquals(
         List.of(

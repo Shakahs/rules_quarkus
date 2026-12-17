@@ -9,6 +9,8 @@ import java.nio.charset.StandardCharsets;
 import java.security.DigestOutputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.Base64;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -20,8 +22,69 @@ import java.util.HexFormat;
 public final class BazelRuntimeKey {
   private BazelRuntimeKey() {}
 
+  private static final String RUNTIME_KEY_VERSION = "bazel-test-mode-runtime-v2";
+
+  /**
+   * The key of a resident runtime: the digests of {@code requiredPaths}' files, which are what its
+   * JVM keeps: its configuration (JDK and flags), its JDK, its worker and its system class path.
+   *
+   * @param inputs the worker request's input digests
+   * @param requiredPaths each file's key path to {@code F:} or {@code D:} and its exec path
+   * @throws IOException if a required file has no BuildBuddy FileNode digest
+   */
   public static String calculateRuntimeKey(List<Input> inputs, Map<String, String> requiredPaths)
       throws IOException {
+    return hash(RUNTIME_KEY_VERSION, requiredDigests(inputs, requiredPaths));
+  }
+
+  /**
+   * The key entries of {@code requiredPaths}' files, sorted: {@code <key path>\t<base64 FileNode>}
+   * lines, from which {@link #configuredRuntimeKey} computes the key once the test's
+   * configuration is added. Model assembly writes the entries a suite's tests share, its JDK,
+   * worker and system class path, so the key is the same as {@link #calculateRuntimeKey} over all
+   * of them: it names what the runtime's JVM keeps, never the suite.
+   *
+   * @param inputs the worker request's input digests
+   * @param requiredPaths each file's key path to {@code F:} or {@code D:} and its exec path
+   * @throws IOException if a required file has no BuildBuddy FileNode digest
+   */
+  public static List<String> runtimeKeyEntries(List<Input> inputs, Map<String, String> requiredPaths)
+      throws IOException {
+    var encoder = Base64.getEncoder();
+    return requiredDigests(inputs, requiredPaths).entrySet().stream()
+        .map(entry -> entry.getKey() + "\t" + encoder.encodeToString(entry.getValue()))
+        .toList();
+  }
+
+  /**
+   * The runtime key of a test: {@link #calculateRuntimeKey} over the entries {@link
+   * #runtimeKeyEntries} wrote and the test's runtime configuration under {@code @configuration}.
+   *
+   * @param entries the {@link #runtimeKeyEntries} lines
+   * @param inputs the worker request's input digests
+   * @param configurationPath the exec path of the test's runtime configuration
+   * @throws IOException if an entry is malformed, or the configuration has no BuildBuddy FileNode
+   *     digest
+   */
+  public static String configuredRuntimeKey(
+      List<String> entries, List<Input> inputs, String configurationPath) throws IOException {
+    var digests = requiredDigests(inputs, Map.of("@configuration", "F:" + configurationPath));
+    var decoder = Base64.getDecoder();
+    for (String entry : entries) {
+      int separator = entry.indexOf('\t');
+      if (separator <= 0) {
+        throw new IOException("Invalid runtime key entry: " + entry);
+      }
+      if (digests.put(entry.substring(0, separator), decoder.decode(entry.substring(separator + 1)))
+          != null) {
+        throw new IOException("Duplicate runtime key entry: " + entry.substring(0, separator));
+      }
+    }
+    return hash(RUNTIME_KEY_VERSION, digests);
+  }
+
+  private static TreeMap<String, byte[]> requiredDigests(
+      List<Input> inputs, Map<String, String> requiredPaths) throws IOException {
     if (inputs.isEmpty()) {
       throw new IOException("Runtime reuse requires Bazel worker input digests; enable worker execution");
     }
@@ -56,6 +119,10 @@ public final class BazelRuntimeKey {
         throw new IOException("Bazel supplied no input digest for " + required.getValue());
       }
     }
+    return digests;
+  }
+
+  private static String hash(String version, TreeMap<String, byte[]> digests) throws IOException {
     MessageDigest digest;
     try {
       digest = MessageDigest.getInstance("SHA-256");
@@ -63,7 +130,7 @@ public final class BazelRuntimeKey {
       throw new IllegalStateException("JDK must support SHA-256", failure);
     }
     try (var output = new DataOutputStream(new DigestOutputStream(OutputStream.nullOutputStream(), digest))) {
-      writeBytes(output, "bazel-test-mode-runtime-v2".getBytes(StandardCharsets.UTF_8));
+      writeBytes(output, version.getBytes(StandardCharsets.UTF_8));
       output.writeInt(digests.size());
       for (var entry : digests.entrySet()) {
         writeBytes(output, entry.getKey().getBytes(StandardCharsets.UTF_8));
@@ -97,16 +164,15 @@ public final class BazelRuntimeKey {
   }
 
   /**
-   * The path of every file under {@code modulePaths}, as the worker request's inputs list them,
-   * sorted: {@code <module path>/<path in the module>} lines.
+   * The paths of {@code files} under {@code modulePaths}, sorted: {@code <module path>/<path in
+   * the module>} lines.
    *
-   * @param inputs the worker request's inputs
+   * @param files file paths, such as those {@link #moduleFileDigests} lists
    * @param modulePaths the modules' directories, as exec paths
    */
-  public static List<String> moduleFiles(List<Input> inputs, List<String> modulePaths) {
+  public static List<String> moduleFiles(Collection<String> files, List<String> modulePaths) {
     var modules = new HashSet<>(modulePaths);
-    return inputs.stream()
-        .map(Input::getPath)
+    return files.stream()
         .filter(path -> isUnderModule(path, modules))
         .sorted()
         .distinct()

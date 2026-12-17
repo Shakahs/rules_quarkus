@@ -33,6 +33,9 @@ public final class QuarkifierLauncher {
         var command = QuarkifierCommand.createCommandLine();
         AssembleModelCommand assembler = command.getSubcommands().get("assemble-model").getCommand();
         assembler.setInputDigests(request.getInputsList());
+        PlanTestSessionCommand planner =
+            command.getSubcommands().get("plan-test-session").getCommand();
+        planner.setInputDigests(request.getInputsList());
         command.setOut(writer);
         command.setErr(writer);
         return command.execute(request.getArgumentsList().toArray(String[]::new));

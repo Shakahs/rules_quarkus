@@ -11,6 +11,7 @@ import picocli.CommandLine.Command;
  * <ul>
  *   <li>{@code augmentation} — run Quarkus build-time augmentation
  *   <li>{@code assemble-model} — assemble the explicit Bazel application model
+ *   <li>{@code plan-test-session} — plan a test's resident runtime session from its suite's model
  *   <li>{@code discover-extensions} — read deployment coordinates from runtime descriptors
  *   <li>{@code enrich-extension} — enrich a quarkus-extension.yaml with build metadata
  * </ul>
@@ -26,6 +27,7 @@ import picocli.CommandLine.Command;
       CodeGenerationCommand.class,
       DiscoverExtensionsCommand.class,
       EnrichExtensionCommand.class,
+      PlanTestSessionCommand.class,
       TestRuntimeCommand.class,
       ResidentTestRuntimeCommand.class
     })
